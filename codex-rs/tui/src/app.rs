@@ -308,6 +308,7 @@ mod voice_owner;
 #[cfg(test)]
 #[path = "app/warnings_tests.rs"]
 mod warnings_tests;
+pub(crate) mod workflows;
 mod working_directory;
 mod workspace_hud;
 
@@ -590,6 +591,9 @@ pub(crate) struct App {
     pending_server_profiles: HashMap<ThreadId, PermissionProfileSelection>,
 
     pub(crate) file_search: FileSearchManager,
+
+    /// Session-local workflow card state; the app-server remains the source of truth.
+    pub(crate) workflow_cards: crate::history_cell::WorkflowCardStore,
 
     pub(crate) transcript_cells: Vec<Arc<dyn HistoryCell>>,
     native_history: native_history::NativeHistory,
@@ -942,6 +946,12 @@ impl App {
             || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != crossterm::event::MouseEventKind::Moved)
         {
             self.chat_widget.acknowledge_program_status();
+        }
+        if self.overlay.is_none()
+            && let TuiEvent::Mouse(mouse) = &event
+            && self.chat_widget.handle_active_view_mouse(*mouse)
+        {
+            return Ok(AppRunControl::Continue);
         }
         let idle_draw = matches!(event, TuiEvent::Draw);
         if let TuiEvent::Key(key) = &event {
@@ -1315,6 +1325,7 @@ impl App {
                         self.rebuild_transcript_after_backtrack(tui, screen_size.into())?;
                         self.backtrack_render_pending = false;
                     }
+                    self.hydrate_workflows_if_needed(app_server);
                     self.chat_widget.maybe_post_pending_notification(tui);
                     if self
                         .chat_widget

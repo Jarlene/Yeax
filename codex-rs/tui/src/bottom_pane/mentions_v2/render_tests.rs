@@ -175,6 +175,7 @@ fn fuzzy_matches_preserve_graphemes_when_truncated() {
     let file = SearchResult {
         display_name: path.to_string(),
         description: None,
+        label_style: ThreadLabelStyle::Plain,
         mention_type: MentionType::File,
         selection: Selection::File(path.into()),
         match_indices: Some(vec![0, 1]),

@@ -30,6 +30,7 @@ use crate::tools::handlers::TestSyncHandler;
 use crate::tools::handlers::ToolSearchHandlerCache;
 use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WaitForEnvironmentHandler;
+use crate::tools::handlers::WorkflowHandler;
 use crate::tools::handlers::WriteStdinHandler;
 use crate::tools::handlers::extension_tools::ExtensionToolAdapter;
 use crate::tools::handlers::multi_agents::CloseAgentHandler;
@@ -150,23 +151,26 @@ pub(crate) fn build_tool_router(
     let mut registry = ToolRegistry::with_tool_policy(Arc::clone(&session.tool_policy));
     add_core_tool_sources(&context, &mut registry);
 
-    let registered_mcp_tools = session.services.mcp_handler_cache.append_mcp_tools(
-        mcp,
-        &turn_context.config,
-        apps_enabled,
-        &mcp.config().mcp_server_catalog,
-        model_info.supports_search_tool,
-        session.services.mcp_manager.shared_definitions(),
-        &mut registry,
-    );
+    let restricted = restricted_workflow_mode(turn_context).is_some();
     let search = step_store.get::<crate::model_search::ModelSearch>();
-    apply_mcp_tool_exposure_policy(
-        turn_context,
-        model_info,
-        mcp,
-        &registered_mcp_tools,
-        &mut registry,
-    );
+    if !restricted {
+        let registered_mcp_tools = session.services.mcp_handler_cache.append_mcp_tools(
+            mcp,
+            &turn_context.config,
+            apps_enabled,
+            &mcp.config().mcp_server_catalog,
+            model_info.supports_search_tool,
+            session.services.mcp_manager.shared_definitions(),
+            &mut registry,
+        );
+        apply_mcp_tool_exposure_policy(
+            turn_context,
+            model_info,
+            mcp,
+            &registered_mcp_tools,
+            &mut registry,
+        );
+    }
     let standalone_web_search_tool = append_extension_tool_executors(
         turn_context,
         model_info,
@@ -196,7 +200,9 @@ pub(crate) fn build_tool_router(
     if native_mode.is_none() {
         registry.remove(&ToolName::namespaced("web", "run"));
     }
-    append_dynamic_tool_runtimes(dynamic_tools, &mut registry);
+    if !restricted {
+        append_dynamic_tool_runtimes(dynamic_tools, &mut registry);
+    }
     let hosted_specs = if let Some(mode) = native_mode {
         hosted_model_tool_specs(
             turn_context,
@@ -360,8 +366,10 @@ pub(crate) fn append_source_tools(
     >,
     dynamic_tools: &[DynamicToolSpec],
 ) -> Vec<ToolSpec> {
-    for tool in mcp_tools {
-        registry.register_external_with_exposure(tool.runtime, tool.exposure);
+    if restricted_workflow_mode(turn_context).is_none() {
+        for tool in mcp_tools {
+            registry.register_external_with_exposure(tool.runtime, tool.exposure);
+        }
     }
     let standalone_web_search_tool = append_extension_tool_executors(
         turn_context,
@@ -369,7 +377,9 @@ pub(crate) fn append_source_tools(
         extension_tool_executors,
         registry,
     );
-    append_dynamic_tool_runtimes(dynamic_tools, registry);
+    if restricted_workflow_mode(turn_context).is_none() {
+        append_dynamic_tool_runtimes(dynamic_tools, registry);
+    }
     hosted_model_tool_specs(
         turn_context,
         model_info,
@@ -1245,10 +1255,36 @@ fn add_core_tool_sources(context: &CoreToolPlanContext<'_>, registry: &mut ToolR
         return;
     }
 
+    // Build the restricted toolset before Code Mode and tool search index the
+    // registry. Hiding direct specs alone would leave indirect calls available.
+    if let Some(mode) = restricted_workflow_mode(context.turn_context) {
+        registry.add(crate::tools::handlers::WorkflowReadHandler);
+        if context.turn_context.config.update_plan_enabled {
+            registry.add(PlanHandler);
+        }
+        if mode == "execute" {
+            add_shell_tools(context, registry);
+        }
+        if mode == "read-write" && context.model_info.apply_patch_tool_type.is_some() {
+            registry.add(ApplyPatchHandler::new(matches!(
+                tool_environment_mode(context.environments),
+                ToolEnvironmentMode::Multiple
+            )));
+        }
+        add_view_image_tool(context, registry);
+        return;
+    }
     add_shell_tools(context, registry);
     add_mcp_resource_tools(context, registry);
     add_core_utility_tools(context, registry);
     add_collaboration_tools(context, registry);
+}
+
+fn restricted_workflow_mode(turn: &TurnContext) -> Option<&str> {
+    turn.config
+        .workflow_capability_mode
+        .as_deref()
+        .filter(|mode| *mode != "all")
 }
 
 fn standalone_web_search_enabled(turn_context: &TurnContext, model_info: &ModelInfo) -> bool {
@@ -1464,6 +1500,10 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         registry.add(SleepHandler);
     }
 
+    if features.enabled(Feature::Workflows) && !turn_context.session_source.is_non_root_agent() {
+        registry.add(WorkflowHandler::new(&turn_context.config));
+    }
+
     if tool_suggest_enabled(turn_context)
         && let Some(candidates) = context
             .tool_suggest_candidates
@@ -1494,7 +1534,13 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
         registry.add(TestSyncHandler);
     }
 
-    if features.enabled(Feature::ViewImage) {
+    add_view_image_tool(context, registry);
+}
+
+fn add_view_image_tool(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistry) {
+    let turn_context = context.turn_context;
+    let environment_mode = tool_environment_mode(context.environments);
+    if turn_context.config.features.enabled(Feature::ViewImage) {
         let include_environment_id = matches!(environment_mode, ToolEnvironmentMode::Multiple);
         registry.add(ViewImageHandler::new(ViewImageToolOptions {
             can_request_original_image_detail: can_request_original_image_detail(
@@ -1720,6 +1766,9 @@ fn append_extension_tool_executors(
     for executor in executors {
         let tool_name = executor.tool_name();
         let is_standalone_web_search = tool_name == ToolName::namespaced("web", "run");
+        if restricted_workflow_mode(turn_context).is_some() && !is_standalone_web_search {
+            continue;
+        }
         if is_standalone_web_search && (!standalone_web_search_enabled || !web_search_mode_on) {
             continue;
         }

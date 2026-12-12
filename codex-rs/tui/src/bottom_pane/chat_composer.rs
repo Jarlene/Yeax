@@ -671,6 +671,7 @@ pub(crate) struct ChatComposer {
     service_tier_commands: Vec<ServiceTierCommand>,
     mentions_v2_enabled: bool,
     goal_command_enabled: bool,
+    workflow_command_enabled: bool,
     voice_command_enabled: bool,
     worktrees_enabled: bool,
     windows_degraded_sandbox_active: bool,
@@ -856,6 +857,7 @@ impl ChatComposer {
             service_tier_commands: Vec::new(),
             mentions_v2_enabled: false,
             goal_command_enabled: false,
+            workflow_command_enabled: false,
             voice_command_enabled: false,
             worktrees_enabled: false,
             windows_degraded_sandbox_active: false,
@@ -1068,6 +1070,10 @@ impl ChatComposer {
 
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
         self.update_slash_command_catalog(|composer| composer.goal_command_enabled = enabled);
+    }
+
+    pub fn set_workflow_command_enabled(&mut self, enabled: bool) {
+        self.update_slash_command_catalog(|composer| composer.workflow_command_enabled = enabled);
     }
 
     pub fn set_voice_command_enabled(&mut self, enabled: bool) {
@@ -3644,6 +3650,18 @@ impl ChatComposer {
         if key_event.kind == KeyEventKind::Repeat
             && (self.queue_keys.is_pressed(key_event) || self.submit_keys.is_pressed(key_event))
         {
+            return (InputResult::None, true);
+        }
+        if self.workflow_command_enabled
+            && key_event.code == KeyCode::Tab
+            && key_event.modifiers.is_empty()
+            && !self.draft.is_bash_mode
+            && self.draft.textarea.text().starts_with("/workflow ")
+            && self.draft.textarea.cursor() == self.draft.textarea.text().len()
+        {
+            self.app_event_tx.send(AppEvent::WorkflowComplete(
+                self.draft.textarea.text().to_string(),
+            ));
             return (InputResult::None, true);
         }
         if self.queue_keys.is_pressed(key_event)

@@ -88,6 +88,7 @@ codex-utils-plugins = { workspace = true }
 codex-utils-pty = { workspace = true }
 codex-utils-string = { workspace = true }
 codex-utils-stream-parser = { workspace = true }
+codex-workflow = { workspace = true }
 codex-windows-sandbox = { package = "codex-windows-sandbox", path = "../windows-sandbox-rs" }
 dirs = { workspace = true }
 dunce = { workspace = true }
@@ -98,6 +99,7 @@ hyper-util = { workspace = true }
 iana-time-zone = { workspace = true }
 image = { workspace = true, features = ["jpeg", "png", "webp"] }
 indexmap = { workspace = true }
+jsonschema = { workspace = true }
 libc = { workspace = true }
 once_cell = { workspace = true }
 rand = { workspace = true }
@@ -111,6 +113,7 @@ rmcp = { workspace = true, default-features = false, features = [
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
+sha2 = { workspace = true }
 shlex = { workspace = true }
 similar = { workspace = true }
 tempfile = { workspace = true }
@@ -140,6 +143,9 @@ openssl-sys = { workspace = true, features = ["vendored"] }
 [target.aarch64-unknown-linux-musl.dependencies]
 openssl-sys = { workspace = true, features = ["vendored"] }
 
+[build-dependencies]
+codex-workflow-assets-gen = { workspace = true }
+
 [dev-dependencies]
 codex-backend-client = { workspace = true }
 codex-message-board = { workspace = true }
@@ -159,6 +165,7 @@ codex-utils-redacted-string = { workspace = true }
 codex-utils-rustls-provider = { workspace = true }
 codex-web-search-extension = { workspace = true }
 codex-windows-sandbox-test-support = { workspace = true }
+codex-workflow-assets-gen = { workspace = true }
 core_test_support = { workspace = true }
 ctor = { workspace = true }
 insta = { workspace = true }

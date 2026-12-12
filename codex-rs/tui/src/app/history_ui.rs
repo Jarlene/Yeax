@@ -69,6 +69,63 @@ impl App {
         }
         let is_session_header = cell.as_any().is::<history_cell::SessionInfoCell>();
         let cell: Arc<dyn HistoryCell> = cell.into();
+        // A workflow notification is a complete snapshot. Coalesce consecutive
+        // revisions while the previous card is still the visible history tail.
+        if self.overlay.is_none()
+            && let Some(run_id) = cell
+                .as_any()
+                .downcast_ref::<history_cell::WorkflowHistoryCell>()
+                .and_then(|card| card.run_id.as_ref())
+            && let Some(previous) = self.transcript_cells.last()
+            && previous
+                .as_any()
+                .downcast_ref::<history_cell::WorkflowHistoryCell>()
+                .is_some_and(|card| card.run_id.as_ref() == Some(run_id))
+        {
+            let previous = Arc::clone(previous);
+            let updated = &cell;
+            let replaced = if tui.is_owned_screen() {
+                true
+            } else if self.native_history.contains(&previous) {
+                self.native_history
+                    .consolidate(std::slice::from_ref(&previous), updated);
+                true
+            } else if let Some(tail) = &self.last_rendered_history_tail
+                && tail.cell.ptr_eq(&Arc::downgrade(&previous))
+            {
+                let width = self
+                    .chat_widget
+                    .history_wrap_width(tui.terminal.last_known_screen_size.width);
+                let lines = updated.display_hyperlink_lines_for_mode(
+                    width,
+                    self.chat_widget.history_render_mode(),
+                );
+                if tui
+                    .replace_visible_history_tail(
+                        &tail.lines,
+                        &lines,
+                        self.history_line_wrap_policy(),
+                    )
+                    .unwrap_or(false)
+                {
+                    self.last_rendered_history_tail = Some(RenderedHistoryTail {
+                        cell: Arc::downgrade(updated),
+                        lines,
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if replaced {
+                self.transcript_cells.pop();
+                self.transcript_cells.push(cell);
+                tui.frame_requester().schedule_frame();
+                return;
+            }
+        }
         if let Some(Overlay::Transcript(t)) = &mut self.overlay {
             t.insert_cell(cell.clone());
             tui.frame_requester().schedule_frame();

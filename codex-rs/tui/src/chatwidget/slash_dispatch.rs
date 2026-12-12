@@ -54,6 +54,18 @@ impl ChatWidget {
         self.bottom_pane.record_pending_slash_command_history();
     }
 
+    fn dispatch_workflow_command(&mut self, command: crate::app::workflows::WorkflowCommand) {
+        let Some(thread_id) = self.thread_id else {
+            self.add_info_message(
+                "The session must start before you can use workflows.".to_string(),
+                None,
+            );
+            return;
+        };
+        self.app_event_tx
+            .send(AppEvent::WorkflowCommand { thread_id, command });
+    }
+
     pub(super) fn handle_service_tier_command_dispatch(&mut self, command: ServiceTierCommand) {
         self.transcript.last_status_copy_targets = None;
         if self.active_side_conversation {
@@ -623,6 +635,17 @@ impl ChatWidget {
                     );
                 }
             }
+            SlashCommand::DeepResearch => {
+                self.add_info_message("Usage: /deep-research <query>".to_string(), None);
+            }
+            SlashCommand::Workflow => {
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Overview);
+            }
+            SlashCommand::Workflows => {
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Runs {
+                    include_completed: true,
+                });
+            }
             SlashCommand::TestApproval => {
                 use std::collections::HashMap;
 
@@ -1164,6 +1187,30 @@ impl ChatWidget {
             SlashCommand::Pets if !trimmed.is_empty() => {
                 self.select_pet_by_id(args);
             }
+            SlashCommand::DeepResearch if !trimmed.is_empty() => {
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Start(
+                    crate::app::workflows::WorkflowStartArgs {
+                        name: "deep-research".into(),
+                        args: Some(serde_json::json!({"query":trimmed})),
+                        ..Default::default()
+                    },
+                ));
+                self.append_message_history_entry(format!("/deep-research {trimmed}"));
+            }
+            SlashCommand::Workflow => {
+                match crate::app::workflows::parse_workflow_command(trimmed) {
+                    Ok(command) => {
+                        self.dispatch_workflow_command(command);
+                        self.append_message_history_entry(format!("/workflow {trimmed}"));
+                    }
+                    Err(error) => self.add_error_message(error.to_string()),
+                }
+            }
+            SlashCommand::Workflows => {
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Runs {
+                    include_completed: true,
+                });
+            }
             _ => self.dispatch_command_from_source(cmd, source),
         }
         if source == SlashCommandDispatchSource::Live && cmd != SlashCommand::Goal {
@@ -1299,6 +1346,7 @@ impl ChatWidget {
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
             token_activity_command_enabled: self.has_codex_backend_auth,
             goal_command_enabled: self.config.features.enabled(Feature::Goals),
+            workflow_command_enabled: self.config.features.enabled(Feature::Workflows),
             service_tier_commands_enabled: !self.current_model_service_tier_commands().is_empty(),
             daybreak_command_description: self.daybreak_command_description(),
             voice_command_enabled: self.realtime_conversation_available_for_thread,
@@ -1394,7 +1442,10 @@ impl ChatWidget {
             | SlashCommand::Config
             | SlashCommand::Theme
             | SlashCommand::Tui
-            | SlashCommand::Pets => QueueDrain::Stop,
+            | SlashCommand::Pets
+            | SlashCommand::Workflow
+            | SlashCommand::DeepResearch
+            | SlashCommand::Workflows => QueueDrain::Stop,
         }
     }
 

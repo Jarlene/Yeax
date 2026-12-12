@@ -1328,6 +1328,29 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
 }
 
 #[tokio::test]
+async fn workflow_revisions_replace_only_the_matching_history_tail() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let initial = app.transcript_cells.len();
+    for (run_id, status) in [
+        ("alpha", "active"),
+        ("alpha", "complete"),
+        ("beta", "active"),
+    ] {
+        let mut cell = crate::history_cell::WorkflowHistoryCell::from_strings(vec![status.into()]);
+        cell.run_id = Some(run_id.into());
+        app.insert_history_cell(&mut tui, Box::new(cell));
+    }
+    assert_eq!(app.transcript_cells.len(), initial + 2);
+    assert_eq!(
+        app.transcript_cells[initial].raw_lines()[0].to_string(),
+        "complete"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn active_history_batch_is_delivered_without_replay_buffering() -> Result<()> {
     let mut app = make_test_app().await;
     let thread_id = ThreadId::new();
@@ -9152,6 +9175,7 @@ async fn make_test_app() -> Box<App> {
         runtime_approvals_reviewer_override: None,
         runtime_permission_profile_override: None,
         file_search,
+        workflow_cards: crate::history_cell::WorkflowCardStore::default(),
         transcript_cells: Vec::new(),
         native_history: Default::default(),
         turn_tips: Default::default(),
@@ -9295,6 +9319,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             runtime_approvals_reviewer_override: None,
             runtime_permission_profile_override: None,
             file_search,
+            workflow_cards: crate::history_cell::WorkflowCardStore::default(),
             transcript_cells: Vec::new(),
             native_history: Default::default(),
             turn_tips: Default::default(),

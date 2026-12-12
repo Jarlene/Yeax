@@ -921,6 +921,24 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
     },
 
+    /// Populate the composer so workflow arguments can be edited before launch.
+    WorkflowDraft(String),
+    WorkflowComplete(String),
+    WorkflowHydrated {
+        thread_id: ThreadId,
+        response: codex_app_server_protocol::WorkflowListResponse,
+    },
+    WorkflowApplyCompletion {
+        original: String,
+        replacement: String,
+    },
+
+    /// Run a workflow control command for the active thread via app-server.
+    WorkflowCommand {
+        thread_id: ThreadId,
+        command: crate::app::workflows::WorkflowCommand,
+    },
+
     /// Result of refreshing rate limits.
     RateLimitsLoaded {
         request_id: u64,

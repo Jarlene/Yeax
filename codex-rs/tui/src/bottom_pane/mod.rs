@@ -677,6 +677,11 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    pub fn set_workflow_command_enabled(&mut self, enabled: bool) {
+        self.composer.set_workflow_command_enabled(enabled);
+        self.request_redraw();
+    }
+
     pub fn set_voice_command_enabled(&mut self, enabled: bool) {
         self.composer.set_voice_command_enabled(enabled);
         self.request_redraw();
@@ -2037,6 +2042,21 @@ impl BottomPane {
             return false;
         }
         self.composer.prepare_mouse(event)
+    }
+
+    pub(crate) fn handle_active_view_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
+        let Some(view) = self.view_stack.last_mut() else {
+            return false;
+        };
+        if !view.handle_mouse_event(event) {
+            return false;
+        }
+        if view.is_complete() {
+            let completion = view.completion();
+            self.pop_active_view_with_completion(completion);
+        }
+        self.request_redraw();
+        true
     }
 
     pub(crate) fn handle_composer_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {

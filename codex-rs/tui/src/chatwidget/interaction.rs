@@ -58,6 +58,10 @@ impl ChatWidget {
         self.bottom_pane.set_composer_cursor(cursor);
     }
 
+    pub(crate) fn handle_active_view_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
+        self.bottom_pane.handle_active_view_mouse(event)
+    }
+
     pub(crate) fn handle_composer_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
         self.bottom_pane.handle_composer_mouse(event)
     }

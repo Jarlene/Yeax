@@ -941,6 +941,62 @@ async fn update_plan_tool_respects_config_gate() {
 }
 
 #[tokio::test]
+async fn workflow_tool_requires_feature_and_root_agent() {
+    let feature_only = probe(|turn| {
+        set_features(turn, &[Feature::Workflows]);
+    })
+    .await;
+    feature_only.assert_visible_contains(&["workflow"]);
+    feature_only.assert_registered_contains(&["workflow"]);
+
+    let v2_only = probe(|turn| {
+        set_feature(turn, Feature::Workflows, false);
+        set_features(turn, &[Feature::MultiAgentV2]);
+    })
+    .await;
+    v2_only.assert_visible_lacks(&["workflow"]);
+    v2_only.assert_registered_lacks(&["workflow"]);
+
+    let root = probe(|turn| {
+        set_features(turn, &[Feature::Workflows, Feature::MultiAgentV2]);
+    })
+    .await;
+    root.assert_visible_contains(&["workflow"]);
+    root.assert_registered_contains(&["workflow"]);
+    let ToolSpec::Function(tool) = root.visible_spec("workflow") else {
+        panic!("workflow must be a plain function tool");
+    };
+    assert!(
+        tool.description
+            .contains("The following workflows are available")
+    );
+    assert!(tool.description.contains("parallel"));
+    assert!(tool.description.contains("pipeline"));
+    assert!(
+        tool.parameters
+            .properties
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key("source") && properties.contains_key("agent_budget")
+            })
+    );
+
+    let child = probe(|turn| {
+        set_features(turn, &[Feature::Workflows, Feature::MultiAgentV2]);
+        turn.session_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: ThreadId::new(),
+            depth: 1,
+            agent_path: Some(AgentPath::try_from("/root/worker").expect("valid agent path")),
+            agent_nickname: None,
+            agent_role: None,
+        });
+    })
+    .await;
+    child.assert_visible_lacks(&["workflow"]);
+    child.assert_registered_lacks(&["workflow"]);
+}
+
+#[tokio::test]
 async fn request_user_input_stays_direct_in_code_mode_only() {
     let plan = probe(|turn| {
         set_features(turn, &[Feature::CodeMode, Feature::CodeModeOnly]);
@@ -3432,3 +3488,52 @@ async fn hosted_web_search_and_standalone_image_generation_follow_runtime_gates(
 
 #[path = "spec_plan_strict_third_party_tests.rs"]
 mod strict_third_party;
+
+#[tokio::test]
+async fn workflow_capability_modes_limit_the_executable_registry() {
+    for mode in ["read-only", "read-write", "execute"] {
+        let plan = probe_with(
+            |turn| {
+                set_features(
+                    turn,
+                    &[
+                        Feature::ShellTool,
+                        Feature::UnifiedExec,
+                        Feature::MultiAgentV2,
+                        Feature::Workflows,
+                    ],
+                );
+                update_turn_settings_for_test(turn, |settings| {
+                    let model = Arc::make_mut(&mut settings.model_info);
+                    model.shell_type = ConfigShellToolType::UnifiedExec;
+                    model.apply_patch_tool_type = Some(ApplyPatchToolType::Freeform);
+                });
+                update_config(turn, |config| {
+                    config.workflow_capability_mode = Some(mode.into())
+                });
+            },
+            ToolPlanInputs {
+                dynamic_tools: vec![dynamic_tool(None, "custom_client_action", false)],
+                ..Default::default()
+            },
+        )
+        .await;
+        plan.assert_registered_contains(&["inspect_path"]);
+        plan.assert_registered_lacks(&[
+            "workflow",
+            "spawn_agent",
+            "custom_client_action",
+            "request_permissions",
+        ]);
+        if mode == "execute" {
+            plan.assert_registered_contains(&["exec_command", "write_stdin"]);
+        } else {
+            plan.assert_registered_lacks(&["exec_command", "write_stdin"]);
+        }
+        if mode == "read-write" {
+            plan.assert_registered_contains(&["apply_patch"]);
+        } else {
+            plan.assert_registered_lacks(&["apply_patch"]);
+        }
+    }
+}

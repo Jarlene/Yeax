@@ -62,6 +62,7 @@ pub(crate) struct BuiltinCommandFlags {
     pub(crate) service_tier_commands_enabled: bool,
     pub(crate) daybreak_command_description: Option<&'static str>,
     pub(crate) goal_command_enabled: bool,
+    pub(crate) workflow_command_enabled: bool,
     pub(crate) voice_command_enabled: bool,
     pub(crate) worktrees_enabled: bool,
     pub(crate) allow_elevate_sandbox: bool,
@@ -77,6 +78,13 @@ pub(crate) fn builtins_for_input(flags: BuiltinCommandFlags) -> Vec<(&'static st
         .filter(|(_, cmd)| flags.connectors_enabled || *cmd != SlashCommand::Apps)
         .filter(|(_, cmd)| flags.plugins_command_enabled || *cmd != SlashCommand::Plugins)
         .filter(|(_, cmd)| flags.token_activity_command_enabled || *cmd != SlashCommand::Usage)
+        .filter(|(_, cmd)| {
+            flags.workflow_command_enabled
+                || !matches!(
+                    cmd,
+                    SlashCommand::Workflow | SlashCommand::Workflows | SlashCommand::DeepResearch
+                )
+        })
         .filter(|(_, cmd)| flags.goal_command_enabled || *cmd != SlashCommand::Goal)
         .filter(|(_, cmd)| flags.worktrees_enabled || *cmd != SlashCommand::Worktree)
         .filter(|(_, cmd)| flags.voice_command_enabled || *cmd != SlashCommand::Voice)
@@ -177,6 +185,27 @@ mod tests {
     use pretty_assertions::assert_eq;
     use std::slice::from_ref;
 
+    #[test]
+    fn workflow_commands_follow_thread_feature_gate() {
+        let mut flags = all_enabled_flags();
+        assert_eq!(
+            find_builtin_command("workflow", flags),
+            Some(SlashCommand::Workflow)
+        );
+        assert_eq!(
+            find_builtin_command("workflows", flags),
+            Some(SlashCommand::Workflows)
+        );
+        assert_eq!(
+            find_builtin_command("deep-research", flags),
+            Some(SlashCommand::DeepResearch)
+        );
+        flags.workflow_command_enabled = false;
+        assert_eq!(find_builtin_command("deep-research", flags), None);
+        assert_eq!(find_builtin_command("workflow", flags), None);
+        assert_eq!(find_builtin_command("workflows", flags), None);
+    }
+
     fn all_enabled_flags() -> BuiltinCommandFlags {
         BuiltinCommandFlags {
             collaboration_modes_enabled: true,
@@ -186,6 +215,7 @@ mod tests {
             service_tier_commands_enabled: true,
             daybreak_command_description: Some(""),
             goal_command_enabled: true,
+            workflow_command_enabled: true,
             voice_command_enabled: true,
             worktrees_enabled: true,
             allow_elevate_sandbox: true,

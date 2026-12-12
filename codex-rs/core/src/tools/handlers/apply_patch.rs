@@ -620,7 +620,21 @@ async fn execute_prepared_patch(
         &tool_ctx.call_id,
         tracker,
     );
-    emitter.finish(event_ctx, result, delta.as_ref()).await
+    let mut output = emitter.finish(event_ctx, result, delta.as_ref()).await?;
+    if tool_ctx
+        .step_context
+        .turn
+        .config
+        .features
+        .enabled(codex_features::Feature::Workflows)
+    {
+        Box::pin(crate::workflow::authoring::check(
+            &request.action,
+            &mut output,
+        ))
+        .await;
+    }
+    Ok(output)
 }
 
 fn require_environment_id(

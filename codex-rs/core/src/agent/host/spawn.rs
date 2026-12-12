@@ -1,12 +1,15 @@
 //! Create a host-reserved child on the invoking thread's manager.
 
+use super::completion::AgentTurnOutcomeReporter;
 use super::invocation::HostToolInvocationLookup;
 use super::invocation::ToolInvocationContext;
+use super::ownership::AgentRuntimeOwnership;
 use super::types::HostThreadSpawnReservation;
 use super::types::PreparedChildInheritance;
 use crate::agent::control::AgentControlInit;
 use crate::agent::control::PendingSpawn;
 use crate::agent::control::SpawnOwner;
+use crate::agent::control::WorkflowChildGuard;
 use crate::agent::control::effective_spawn_config;
 use crate::agent::control::fresh_child_history_and_tools;
 use crate::agent::control::inherited_exec_policy_for_parent;
@@ -29,9 +32,34 @@ use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadSource;
 use std::sync::Arc;
 
+/// Coordination choices for a child created outside a tool invocation.
+///
+/// The tool path keeps [`HostChildExtras::default`] so its startup inputs stay
+/// byte-for-byte identical to the pre-workflow behavior.
+pub(crate) struct HostChildExtras {
+    pub(crate) ownership: AgentRuntimeOwnership,
+    pub(crate) outcome_reporter: Option<Arc<dyn AgentTurnOutcomeReporter>>,
+    /// Run id; `Some` registers the child in the tree's workflow registry.
+    pub(crate) workflow_run: Option<String>,
+    /// A completed child of this workflow whose history will seed the next one.
+    pub(crate) resume_from: Option<codex_protocol::ThreadId>,
+}
+
+impl Default for HostChildExtras {
+    fn default() -> Self {
+        Self {
+            ownership: AgentRuntimeOwnership::Controller,
+            outcome_reporter: None,
+            workflow_run: None,
+            resume_from: None,
+        }
+    }
+}
+
 async fn prepare_spawn_inputs(
     parent: &CodexThread,
     request: ChildSpawnSettings,
+    resume_from: Option<codex_protocol::ThreadId>,
 ) -> Result<(
     StartThreadOptions,
     PreparedChildInheritance,
@@ -51,10 +79,25 @@ async fn prepare_spawn_inputs(
         CodexErr::InvalidRequest("prepared spawn requires captured environments".into())
     })?;
     let (initial_history, history_mode, dynamic_tools) = if options.fork_mode.is_some() {
-        let (history, mode) =
-            prepare_forked_history(&state, &source, &options, &config, MultiAgentVersion::V2)
-                .await
-                .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
+        let mut history_source = source.clone();
+        if let Some(previous) = resume_from
+            && let codex_protocol::protocol::SessionSource::SubAgent(
+                codex_protocol::protocol::SubAgentSource::ThreadSpawn {
+                    parent_thread_id, ..
+                },
+            ) = &mut history_source
+        {
+            *parent_thread_id = previous;
+        }
+        let (history, mode) = prepare_forked_history(
+            &state,
+            &history_source,
+            &options,
+            &config,
+            MultiAgentVersion::V2,
+        )
+        .await
+        .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
         (history, mode, Vec::new())
     } else {
         let (mode, tools) =
@@ -93,20 +136,24 @@ async fn prepare_spawn_inputs(
         instructions,
         exec_policy,
         originator: parent.session.originator().await,
-        attachment_source: options.fork_mode.is_some().then_some(caller),
+        attachment_source: options
+            .fork_mode
+            .is_some()
+            .then_some(resume_from.unwrap_or(caller)),
     };
     Ok((thread_options, inheritance, client_metadata))
 }
 
-pub(super) async fn create_spawn(
+async fn create_spawn_impl(
     parent: &CodexThread,
-    invocation: &ToolInvocationContext,
     request: ChildSpawnSettings,
     task_name: AgentPath,
     reservation: HostThreadSpawnReservation,
+    extras: HostChildExtras,
+    active: Option<&ToolInvocationContext>,
 ) -> std::result::Result<ThreadSpawnResult, ThreadSpawnError> {
     let (mut options, inheritance, client_metadata) =
-        Box::pin(prepare_spawn_inputs(parent, request)).await?;
+        Box::pin(prepare_spawn_inputs(parent, request, extras.resume_from)).await?;
     let caller = parent.session.thread_id;
     let session_id = parent.session.session_id();
     if reservation.control.identity() != session_id
@@ -133,24 +180,47 @@ pub(super) async fn create_spawn(
         .into());
     }
     options.reserved_thread_id = Some(reservation.thread_id);
+    require_host_admission(extras.ownership, reservation.turn_admission.is_some())?;
+    if extras.ownership == AgentRuntimeOwnership::Host {
+        options
+            .thread_extension_init
+            .insert(AgentRuntimeOwnership::Host);
+    }
     if let Some(admission) = reservation.turn_admission {
         options.thread_extension_init.insert(admission);
     }
     if let Some(accounting) = reservation.usage_accounting {
         options.thread_extension_init.insert(accounting);
     }
-    let child = state
-        .spawn_host_child_thread(
-            options,
-            AgentControlInit::Provided {
-                control: reservation.control,
-                runtime: runtime.clone(),
-            },
-            caller,
-            inheritance,
+    if let Some(reporter) = extras.outcome_reporter {
+        options.thread_extension_init.insert(reporter);
+    }
+    // Register before the thread starts: a terminal turn can never precede it.
+    let workflow_path = extras
+        .workflow_run
+        .as_ref()
+        .map(|_| runtime.reserve_workflow_path(&task_name))
+        .transpose()?;
+    let registration = extras.workflow_run.as_deref().map(|run_id| {
+        runtime
+            .workflow_children
+            .register(reservation.thread_id, run_id);
+        WorkflowChildGuard::new(
+            Arc::clone(&runtime.workflow_children),
+            reservation.thread_id,
         )
-        .await
-        .map_err(|error| error.with_agent_context(AgentErrorContext::ChildStartup))?;
+    });
+    let child = Box::pin(state.spawn_host_child_thread(
+        options,
+        AgentControlInit::Provided {
+            control: reservation.control,
+            runtime: runtime.clone(),
+        },
+        caller,
+        inheritance,
+    ))
+    .await
+    .map_err(|error| error.with_agent_context(AgentErrorContext::ChildStartup))?;
     let pending = PendingSpawn::new(
         Arc::clone(&state),
         child.thread_id,
@@ -167,10 +237,9 @@ pub(super) async fn create_spawn(
     }
     let config = effective_spawn_config(&child.thread).await?;
     let status = child.thread.io.agent_status.borrow().clone();
-    let _active = invocation.lock_active()?;
+    let _active = active.map(ToolInvocationContext::lock_active).transpose()?;
     let _membership = pending.disarm();
-    state.notify_thread_created(child.thread_id);
-    Ok(ThreadSpawnResult {
+    let spawned = ThreadSpawnResult {
         agent: LiveAgent {
             thread_id: child.thread_id,
             metadata: AgentMetadata {
@@ -183,7 +252,80 @@ pub(super) async fn create_spawn(
         },
         config,
         task_name,
-    })
+    };
+    if let Some(slot) = workflow_path {
+        slot.commit(spawned.agent.metadata.clone());
+        // The workflow hub owns cleanup from this point, even when the
+        // caller is dropped before the initial prompt has been delivered.
+        if let Some(guard) = registration {
+            guard.disarm();
+        }
+    }
+    state.notify_thread_created(child.thread_id);
+    Ok(spawned)
+}
+
+/// Existing tool entry point; signature and behavior are unchanged.
+pub(super) async fn create_spawn(
+    parent: &CodexThread,
+    invocation: &ToolInvocationContext,
+    request: ChildSpawnSettings,
+    task_name: AgentPath,
+    reservation: HostThreadSpawnReservation,
+) -> std::result::Result<ThreadSpawnResult, ThreadSpawnError> {
+    create_spawn_impl(
+        parent,
+        request,
+        task_name,
+        reservation,
+        HostChildExtras::default(),
+        Some(invocation),
+    )
+    .await
+}
+
+/// Background host entry point: no tool invocation owns the child.
+pub(crate) async fn create_host_child(
+    parent: &CodexThread,
+    settings: ChildSpawnSettings,
+    task_name: AgentPath,
+    reservation: HostThreadSpawnReservation,
+    extras: HostChildExtras,
+) -> std::result::Result<ThreadSpawnResult, ThreadSpawnError> {
+    // LocalAgentControl::send resolves the author even when the workflow
+    // starts from the TUI before any regular agent tool has initialized it.
+    parent
+        .session
+        .services
+        .local_agent_runtime
+        .register_session_root(
+            parent.session.thread_id,
+            parent.session_source.parent_thread_id(),
+        );
+    Box::pin(create_spawn_impl(
+        parent,
+        settings,
+        task_name,
+        reservation,
+        extras,
+        None,
+    ))
+    .await
+}
+
+/// A host-owned child runs turns outside any parent turn, so it must always
+/// carry a turn-admission permit. Controller-owned (tool) children inherit the
+/// parent turn and do not need one.
+fn require_host_admission(
+    ownership: AgentRuntimeOwnership,
+    has_admission: bool,
+) -> std::result::Result<(), ThreadSpawnError> {
+    if ownership == AgentRuntimeOwnership::Host && !has_admission {
+        return Err(ThreadSpawnError::InvalidRequest(
+            "host-owned child requires turn_admission".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
