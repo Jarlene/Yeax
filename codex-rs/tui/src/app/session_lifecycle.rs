@@ -179,7 +179,11 @@ impl App {
 
         self.sync_active_agent_label();
         let has_non_primary_agent_thread = self.agents().has_child_thread(self.root_thread_id());
-        if !self.config.features.enabled(Feature::Collab) && !has_non_primary_agent_thread {
+        let has_workflows = !self.workflow_cards.cards().is_empty();
+        if !has_workflows
+            && !self.config.features.enabled(Feature::Collab)
+            && !has_non_primary_agent_thread
+        {
             if let Some(root_thread_id) = self.root_thread_id() {
                 self.refresh_agent_picker_threads(app_server, root_thread_id);
             }
@@ -187,7 +191,7 @@ impl App {
             return;
         }
 
-        if self.agents().is_empty() {
+        if self.agents().is_empty() && !has_workflows {
             self.chat_widget
                 .add_info_message("No agents available yet.".to_string(), /*hint*/ None);
             return;
@@ -208,10 +212,22 @@ impl App {
     ) -> SelectionViewParams {
         let mut threads = self.agents().visible_threads();
         let pending = &self.agents().pending_approvals;
+        let runs = self.workflow_cards.cards();
+        let children: std::collections::HashSet<_> = runs
+            .iter()
+            .flat_map(|run| &run.agents)
+            .map(|agent| agent.agent_id.as_str())
+            .collect();
+        // Keep actionable approvals accessible even when grouped under a run.
+        threads.retain(|(id, _)| {
+            pending.contains(id)
+                || Some(*id) == self.active_thread_id()
+                || !children.contains(id.to_string().as_str())
+        });
         threads.sort_by_key(|(id, _)| !pending.contains(id));
         let mut row_ids = Vec::with_capacity(threads.len());
         let mut initial_selected_idx = None;
-        let items: Vec<SelectionItem> = threads
+        let mut items: Vec<SelectionItem> = threads
             .into_iter()
             .enumerate()
             .map(|(idx, (thread_id, entry))| {
@@ -243,6 +259,23 @@ impl App {
                 }
             })
             .collect();
+        if let Some(thread_id) = self.chat_widget.thread_id() {
+            items.extend(runs.into_iter().map(|run| {
+                let run_id = run.run_id.clone();
+                SelectionItem {
+                    name: format!("Workflow · {}", run.name),
+                    description: Some(format!("{} · {} agents", run.status, run.active_agents)),
+                    actions: vec![Box::new(move |tx| {
+                        tx.send(AppEvent::WorkflowCommand {
+                            thread_id,
+                            command: super::workflows::WorkflowCommand::Detail(run_id.clone()),
+                        })
+                    })],
+                    dismiss_on_select: true,
+                    ..Default::default()
+                }
+            }));
+        }
         self.agents_mut().picker_row_ids = row_ids;
 
         SelectionViewParams {

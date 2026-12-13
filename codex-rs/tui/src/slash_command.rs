@@ -42,6 +42,9 @@ pub enum SlashCommand {
     Config,
     Recap,
     Plan,
+    Workflow,
+    Workflows,
+    DeepResearch,
     Voice,
     Goal,
     Persistent,
@@ -144,6 +147,11 @@ impl SlashCommand {
                 "include current selection, open files, and other context from your IDE"
             }
             SlashCommand::Plan => "switch to Plan mode",
+            SlashCommand::DeepResearch => {
+                "research a query with parallel agents and write a cited report"
+            }
+            SlashCommand::Workflow => "start, list, pause, resume, stop, or save a workflow run",
+            SlashCommand::Workflows => "search saved workflows or view runs for the current thread",
             SlashCommand::Voice => "start or stop voice; use /voice settings to choose a voice",
             SlashCommand::Persistent => "enable persistent mode",
             SlashCommand::Goal => "set or view the goal for a long-running task",
@@ -190,6 +198,8 @@ impl SlashCommand {
                 | SlashCommand::Fork
                 | SlashCommand::Plan
                 | SlashCommand::Goal
+                | SlashCommand::Workflow
+                | SlashCommand::DeepResearch
                 | SlashCommand::Voice
                 | SlashCommand::Ide
                 | SlashCommand::Keymap
@@ -334,6 +344,7 @@ impl SlashCommand {
             SlashCommand::TestApproval => true,
             SlashCommand::Dot => true,
             SlashCommand::Agents | SlashCommand::MultiAgents => true,
+            SlashCommand::Workflow | SlashCommand::Workflows | SlashCommand::DeepResearch => true,
             SlashCommand::Config | SlashCommand::Theme | SlashCommand::Pets => false,
         }
     }

@@ -314,6 +314,7 @@ pub(crate) mod turn;
 pub(crate) mod turn_context;
 mod turn_input;
 mod turn_suspension;
+mod workflow_prompt;
 mod world_state;
 use self::code_mode_warning::unsupported_code_mode_warning;
 use self::compaction_replacement::CompactedHistoryReplacement;
@@ -3228,6 +3229,20 @@ impl Session {
         .await;
     }
 
+    /// Delivers a transient event without writing it into the rollout.
+    ///
+    /// Workflow snapshots are re-derivable live state (and may be large), so
+    /// they are forwarded to clients but never persisted as conversation items.
+    pub(crate) async fn send_event_ephemeral(&self, event: Event) {
+        Box::pin(self.send_event_raw_with_persistence(
+            event,
+            /*persist*/ false,
+            /*metadata*/ None,
+            || (),
+        ))
+        .await;
+    }
+
     /// Delivers an event without creating a local rollout for a thread that has not materialized.
     pub(crate) async fn send_event_raw_without_materializing_rollout(&self, event: Event) {
         let persist = match self.current_rollout_path().await {
@@ -3262,6 +3277,13 @@ impl Session {
             }
             None => None,
         };
+        if let Some(progress) = self
+            .services
+            .thread_extension_data
+            .get::<crate::workflow::runtime::ChildProgress>()
+        {
+            progress.observe(&event.msg);
+        }
         self.services.mcp_runtime.observe_event(&event.msg);
         let (before_event, after_event) = match realtime_history.as_mut() {
             Some(history) => {

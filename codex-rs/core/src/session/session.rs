@@ -120,6 +120,7 @@ pub(crate) struct Session {
     pub(super) mcp_elicitation_reviewer_handle: OnceLock<codex_mcp::ElicitationReviewerHandle>,
     pub(super) mcp_elicitation_lifecycle_handle: OnceLock<codex_mcp::ElicitationLifecycle>,
     pub(super) mcp_prewarm_tx: async_channel::Sender<Option<W3cTraceContext>>,
+    pub(crate) workflow_manager: tokio::sync::OnceCell<Arc<crate::workflow::WorkflowManager>>,
     pub(super) mcp_prewarm_shutdown: CancellationToken,
     pub(super) mcp_prewarm_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(crate) conversation: Arc<RealtimeConversationManager>,
@@ -736,6 +737,31 @@ impl Session {
     /// Returns the identity shared by the root thread and all descendant threads.
     pub(crate) fn session_id(&self) -> SessionId {
         self.services.agent_control.identity()
+    }
+
+    /// Freeze the workflow roots when creating the session manager.
+    pub(crate) async fn workflow_paths(
+        &self,
+    ) -> Result<Arc<crate::workflow::WorkflowPaths>, crate::workflow::WorkflowPathError> {
+        let config = self.get_config().await;
+        // Project-scope discovery is gated on the same folder-trust decision
+        // the rest of the session uses; an unset trust level stays untrusted.
+        let project_trusted = config.active_project.is_trusted();
+        let paths = Arc::new(
+            crate::workflow::WorkflowPaths::resolve(
+                config.codex_home.to_path_buf(),
+                &config.cwd.to_path_buf(),
+                &self.thread_id.to_string(),
+                None,
+            )?
+            .with_project_trusted(project_trusted),
+        );
+        Ok(paths)
+    }
+
+    /// `[workflow]` knobs resolved from the effective configuration.
+    pub(crate) async fn workflow_config(&self) -> codex_config::config_toml::WorkflowConfigToml {
+        self.get_config().await.workflow.clone()
     }
 
     pub(crate) async fn originator(&self) -> String {
@@ -2239,6 +2265,7 @@ impl Session {
                 mcp_elicitation_reviewer_handle: OnceLock::new(),
                 mcp_elicitation_lifecycle_handle: OnceLock::new(),
                 mcp_prewarm_tx,
+                workflow_manager: tokio::sync::OnceCell::new(),
                 mcp_prewarm_shutdown: CancellationToken::new(),
                 mcp_prewarm_task: std::sync::Mutex::new(None),
                 conversation: Arc::new(RealtimeConversationManager::new()),

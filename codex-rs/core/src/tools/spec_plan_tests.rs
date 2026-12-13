@@ -1039,6 +1039,62 @@ async fn update_plan_tool_respects_config_gate() {
 }
 
 #[tokio::test]
+async fn workflow_tool_requires_feature_and_root_agent() {
+    let feature_only = probe(|turn| {
+        set_features(turn, &[Feature::Workflows]);
+    })
+    .await;
+    feature_only.assert_visible_contains(&["workflow"]);
+    feature_only.assert_registered_contains(&["workflow"]);
+
+    let v2_only = probe(|turn| {
+        set_feature(turn, Feature::Workflows, false);
+        set_features(turn, &[Feature::MultiAgentV2]);
+    })
+    .await;
+    v2_only.assert_visible_lacks(&["workflow"]);
+    v2_only.assert_registered_lacks(&["workflow"]);
+
+    let root = probe(|turn| {
+        set_features(turn, &[Feature::Workflows, Feature::MultiAgentV2]);
+    })
+    .await;
+    root.assert_visible_contains(&["workflow"]);
+    root.assert_registered_contains(&["workflow"]);
+    let ToolSpec::Function(tool) = root.visible_spec("workflow") else {
+        panic!("workflow must be a plain function tool");
+    };
+    assert!(
+        tool.description
+            .contains("The following workflows are available")
+    );
+    assert!(tool.description.contains("parallel"));
+    assert!(tool.description.contains("pipeline"));
+    assert!(
+        tool.parameters
+            .properties
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key("source") && properties.contains_key("agent_budget")
+            })
+    );
+
+    let child = probe(|turn| {
+        set_features(turn, &[Feature::Workflows, Feature::MultiAgentV2]);
+        turn.session_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: ThreadId::new(),
+            depth: 1,
+            agent_path: Some(AgentPath::try_from("/root/worker").expect("valid agent path")),
+            agent_nickname: None,
+            agent_role: None,
+        });
+    })
+    .await;
+    child.assert_visible_lacks(&["workflow"]);
+    child.assert_registered_lacks(&["workflow"]);
+}
+
+#[tokio::test]
 async fn request_user_input_respects_direct_only_namespace_with_search() {
     let question = ToolName::namespaced("message_user", "request_user_input").to_string();
     let plan = probe(|turn| {
@@ -4163,3 +4219,142 @@ async fn hosted_web_search_and_standalone_image_generation_follow_runtime_gates(
 
 #[path = "spec_plan_strict_third_party_tests.rs"]
 mod strict_third_party;
+
+#[tokio::test]
+async fn workflow_capability_modes_limit_the_executable_registry() {
+    for mode in ["read-only", "read-write", "execute"] {
+        let plan = probe_with(
+            |turn| {
+                set_features(
+                    turn,
+                    &[
+                        Feature::ShellTool,
+                        Feature::UnifiedExec,
+                        Feature::MultiAgentV2,
+                        Feature::Workflows,
+                    ],
+                );
+                update_turn_settings_for_test(turn, |settings| {
+                    let model = Arc::make_mut(&mut settings.model_info);
+                    model.shell_type = ConfigShellToolType::UnifiedExec;
+                    model.apply_patch_tool_type = Some(ApplyPatchToolType::Freeform);
+                });
+                update_config(turn, |config| {
+                    config.workflow_capability_mode = Some(mode.into())
+                });
+            },
+            ToolPlanInputs {
+                dynamic_tools: vec![dynamic_tool(None, "custom_client_action", false)],
+                ..Default::default()
+            },
+        )
+        .await;
+        plan.assert_registered_contains(&["inspect_path"]);
+        plan.assert_registered_lacks(&[
+            "workflow",
+            "spawn_agent",
+            "custom_client_action",
+            "request_permissions",
+        ]);
+        if mode == "execute" {
+            plan.assert_registered_contains(&["exec_command", "write_stdin"]);
+        } else {
+            plan.assert_registered_lacks(&["exec_command", "write_stdin"]);
+        }
+        if mode == "read-write" {
+            plan.assert_registered_contains(&["apply_patch"]);
+        } else {
+            plan.assert_registered_lacks(&["apply_patch"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn workflow_inspection_is_available_in_all_mode_but_not_ordinary_turns() {
+    let ordinary = probe(|_| {}).await;
+    ordinary.assert_registered_lacks(&["inspect_path"]);
+    let all = probe_with(
+        |turn| {
+            update_config(turn, |config| {
+                config.workflow_capability_mode = Some("all".into())
+            });
+        },
+        ToolPlanInputs {
+            dynamic_tools: vec![dynamic_tool(None, "custom_client_action", false)],
+            ..Default::default()
+        },
+    )
+    .await;
+    all.assert_registered_contains(&["inspect_path", "custom_client_action"]);
+    all.assert_visible_contains(&["inspect_path"]);
+}
+
+#[tokio::test]
+async fn workflow_read_only_filters_indirect_sources_before_code_mode_and_search() {
+    let plan = probe_with(
+        |turn| {
+            set_features(
+                turn,
+                &[
+                    Feature::CodeMode,
+                    Feature::CodeModeOnly,
+                    Feature::CodeModeToolSearch,
+                    Feature::IncrementalTools,
+                    Feature::IncrementalExecTools,
+                ],
+            );
+            update_turn_settings_for_test(turn, |settings| {
+                let model = Arc::make_mut(&mut settings.model_info);
+                model.supports_search_tool = true;
+                model.use_responses_lite = true;
+            });
+            update_config(turn, |config| {
+                config.workflow_capability_mode = Some("read-only".into())
+            });
+        },
+        ToolPlanInputs {
+            tool_runtimes: vec![mcp_runtime(
+                "server",
+                "server",
+                "lookup",
+                ToolExposure::Deferred,
+            )],
+            dynamic_tools: vec![dynamic_tool(None, "custom_client_action", false)],
+            extension_tool_executors: vec![Arc::new(DeferredExtensionTool)],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(plan.tool_mode, ToolMode::CodeModeOnly);
+    let description = plan
+        .visible_specs
+        .iter()
+        .find_map(|spec| match spec {
+            ToolSpec::Freeform(tool) if tool.name == codex_code_mode::PUBLIC_TOOL_NAME => {
+                Some(&tool.description)
+            }
+            _ => None,
+        })
+        .expect("code mode");
+    assert!(description.contains("inspect_path"));
+    assert!(!description.contains("tools.exec_command"));
+    assert!(!description.contains("tools.mcp__"));
+    let lookup = ToolName::namespaced("server", "lookup").to_string();
+    let forbidden = [
+        lookup.as_str(),
+        "extension_echo",
+        "custom_client_action",
+        "tool_search",
+        "apply_patch",
+        "exec_command",
+        "write_stdin",
+    ];
+    plan.assert_registered_lacks(&forbidden);
+    assert_eq!(
+        plan.code_mode_tool_names.get("inspect_path"),
+        Some(&ToolName::plain("inspect_path"))
+    );
+    for tool in plan.code_mode_tool_names.values() {
+        assert!(!forbidden.contains(&tool.to_string().as_str()));
+    }
+}

@@ -45,6 +45,11 @@ pub(crate) trait BottomPaneView: Renderable {
     /// Mark a queued editor activation inactive after a non-key interaction.
     fn interrupt_config_editor_transition(&mut self) {}
 
+    /// Return true when this view consumed a pointer event within its rendered area.
+    fn handle_mouse_event(&mut self, _event: crossterm::event::MouseEvent) -> bool {
+        false
+    }
+
     /// Handle a key event while the view is active. A redraw is always
     /// scheduled after this call.
     fn handle_key_event(&mut self, _key_event: KeyEvent) {}

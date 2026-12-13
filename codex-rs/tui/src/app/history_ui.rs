@@ -66,6 +66,27 @@ impl ThreadView {
             return;
         }
         let is_session_header = cell.as_any().is::<history_cell::SessionInfoCell>();
+        // A run has one retained card even when unrelated cells arrive between revisions.
+        if let Some(run_id) = cell
+            .as_any()
+            .downcast_ref::<history_cell::WorkflowHistoryCell>()
+            .and_then(|card| card.run_id.as_ref())
+            && let Some(index) = self.transcript_cells.iter().rposition(|old| {
+                old.as_any()
+                    .downcast_ref::<history_cell::WorkflowHistoryCell>()
+                    .is_some_and(|card| card.run_id.as_ref() == Some(run_id))
+            })
+        {
+            let updated: Arc<dyn HistoryCell> = cell.into();
+            self.consolidate_history_range(output, index..index + 1, &updated);
+            self.transcript_cells[index] = updated;
+            if let Some(Overlay::Transcript(overlay)) = &mut output.overlay {
+                overlay.replace_cells(self.transcript_cells.clone());
+            }
+            output.refresh_backtrack = self.backtrack.overlay_preview_active;
+            output.redraw = true;
+            return;
+        }
         self.append_history_cell(output, cell.into());
         // A committed cell can unblock a settled /usage card that was waiting
         // behind a transient active cell or a provisional stream tail.

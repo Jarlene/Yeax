@@ -340,6 +340,7 @@ impl Default for SelectionViewParams {
 pub(crate) enum SearchMode {
     #[default]
     Immediate,
+    Fuzzy,
     OnDemand(KeyBinding),
 }
 
@@ -503,8 +504,10 @@ impl ListSelectionView {
             Some(active_tab_idx.unwrap_or(0))
         };
         let has_initial_selected_idx = params.initial_selected_idx.is_some();
-        let search_active = matches!(params.search_mode, SearchMode::Immediate)
-            || params.initial_search_query.is_some();
+        let search_active = matches!(
+            params.search_mode,
+            SearchMode::Immediate | SearchMode::Fuzzy
+        ) || params.initial_search_query.is_some();
         let search_query = params.initial_search_query.unwrap_or_default();
         let mut s = Self {
             picker_surface: params.picker_surface,
@@ -709,9 +712,13 @@ impl ListSelectionView {
                 .active_items()
                 .iter()
                 .positions(|item| {
-                    item.search_value
-                        .as_ref()
-                        .is_some_and(|v| v.to_lowercase().contains(&query_lower))
+                    item.search_value.as_ref().is_some_and(|v| {
+                        if matches!(self.search_mode, SearchMode::Fuzzy) {
+                            codex_utils_fuzzy_match::fuzzy_match(v, &query_lower).is_some()
+                        } else {
+                            v.to_lowercase().contains(&query_lower)
+                        }
+                    })
                 })
                 .collect();
         } else {
@@ -1428,7 +1435,7 @@ impl BottomPaneView for ListSelectionView {
             } if self.selected_item_has_toggle()
                 && self.keymap.action_for(key_event).is_none()
                 && (!search_field_visible
-                    || matches!(self.search_mode, SearchMode::Immediate)
+                    || matches!(self.search_mode, SearchMode::Immediate | SearchMode::Fuzzy)
                         && self.search_query.is_empty()) =>
             {
                 self.toggle_selected()
@@ -1438,7 +1445,7 @@ impl BottomPaneView for ListSelectionView {
                 modifiers: KeyModifiers::NONE,
                 ..
             } if search_field_visible
-                && matches!(self.search_mode, SearchMode::Immediate)
+                && matches!(self.search_mode, SearchMode::Immediate | SearchMode::Fuzzy)
                 && self.search_query.is_empty()
                 && self.selected_item_has_toggle_placeholder() => {}
             _ if allow_plain_char_actions
@@ -2501,6 +2508,29 @@ mod tests {
         assert_eq!(view.search_query, "feature/paste-support");
         assert_eq!(view.filtered_indices, vec![1]);
         assert_eq!(view.selected_actual_idx(), Some(1));
+    }
+
+    #[test]
+    fn workflow_catalog_search_matches_non_contiguous_description() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let mut view = new_view(
+            SelectionViewParams {
+                items: ["general", "audit Review pull requests"]
+                    .into_iter()
+                    .map(|text| SelectionItem {
+                        name: text.into(),
+                        search_value: Some(text.into()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                is_searchable: true,
+                search_mode: super::SearchMode::Fuzzy,
+                ..Default::default()
+            },
+            AppEventSender::new(tx),
+        );
+        assert!(view.handle_paste("rvw".into()));
+        assert_eq!(view.filtered_indices, vec![1]);
     }
 
     #[test]

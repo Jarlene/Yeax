@@ -191,6 +191,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         runtime_approvals_reviewer_override: None,
         runtime_permission_profile_override: None,
         file_search,
+        workflow_cards: crate::history_cell::WorkflowCardStore::default(),
         conversation_frame: Default::default(),
         overlay: None,
         retained_analytics: None,

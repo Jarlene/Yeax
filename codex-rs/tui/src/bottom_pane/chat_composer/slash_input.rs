@@ -201,6 +201,7 @@ impl<'a> SlashInput<'a> {
                 service_tier_commands_enabled: self.command_flags.service_tier_commands_enabled,
                 daybreak_command_description: self.command_flags.daybreak_command_description,
                 goal_command_enabled: self.command_flags.goal_command_enabled,
+                workflow_command_enabled: self.command_flags.workflow_command_enabled,
                 persistent_command_description: self.command_flags.persistent_command_description,
                 pets_command_enabled: self.command_flags.pets_command_enabled,
                 dots_enabled: self.command_flags.dots_enabled,
@@ -277,6 +278,7 @@ impl ChatComposer {
             service_tier_commands_enabled: self.service_tier_commands_enabled,
             daybreak_command_description: self.popups.daybreak_command_description,
             goal_command_enabled: self.goal_command_enabled,
+            workflow_command_enabled: self.workflow_command_enabled,
             persistent_command_description: self.persistent_command_description,
             pets_command_enabled: self.pets_command_enabled,
             dots_enabled: self.dots_enabled,
@@ -513,7 +515,7 @@ impl ChatComposer {
                                     |(_, args, _)| parent_owned_command_is_allowed(*cmd, args),
                                 )
                             }
-                            CommandItem::ServiceTier(_) => false,
+                            CommandItem::ServiceTier(_) | CommandItem::Workflow(_) => false,
                         };
                         if !command_is_allowed {
                             return (InputResult::ParentOwnedInputBlocked, true);
@@ -568,6 +570,20 @@ impl ChatComposer {
                         return (result, true);
                     }
 
+                    if let CommandItem::Workflow(entry) = &sel {
+                        let end = self
+                            .draft
+                            .textarea
+                            .text()
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .len();
+                        self.draft
+                            .textarea
+                            .replace_range(0..end, &format!("/workflow {}", entry.name));
+                        return self.handle_submission(false);
+                    }
                     self.stage_selected_slash_command_history(&sel);
                     if !matches!(sel, CommandItem::Builtin(cmd) if cmd.requires_dispatch_validation())
                     {
@@ -577,6 +593,7 @@ impl ChatComposer {
                     return (
                         match sel {
                             CommandItem::Builtin(cmd) => InputResult::Command(cmd),
+                            CommandItem::Workflow(_) => unreachable!("workflow already dispatched"),
                             CommandItem::ServiceTier(command) => {
                                 InputResult::ServiceTierCommand(command)
                             }

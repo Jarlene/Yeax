@@ -747,6 +747,10 @@ impl App {
                 self.refresh_connector_directories(app_server_client.backend_id(), notification);
                 return;
             }
+            ServerNotification::WorkflowUpdated(notification) => {
+                self.apply_workflow_update(notification);
+                return;
+            }
             _ => {}
         }
 

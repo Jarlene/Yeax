@@ -674,6 +674,15 @@ pub struct Config {
     /// Plugin settings resolved with this snapshot, before capability admission.
     pub plugins: codex_config::types::PluginsConfigToml,
 
+    /// `[workflow]` knobs resolved from the merged config layers.
+    pub workflow: codex_config::config_toml::WorkflowConfigToml,
+    /// Runtime-only capability ceiling inherited by a workflow child.
+    #[doc(hidden)]
+    pub workflow_capability_mode: Option<String>,
+    /// Role metadata applied only when preparing a workflow child.
+    #[doc(hidden)]
+    pub workflow_role_capability_mode: Option<String>,
+
     /// Warnings collected during config load that should be shown on startup.
     pub startup_warnings: Vec<String>,
 
@@ -4882,9 +4891,14 @@ impl Config {
             permission_profile_was_constrained,
         )
         .map_err(std::io::Error::from)?;
+        let workflow = cfg.workflow.unwrap_or_default();
+        workflow.validate().map_err(|message|std::io::Error::new(std::io::ErrorKind::InvalidInput,message))?;
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
         let mut config = Self {
             plugins: cfg.plugins,
+            workflow,
+            workflow_capability_mode: None,
+            workflow_role_capability_mode: None,
             prefer_mxc,
             model,
             daybreak_enabled: cfg.daybreak.unwrap_or(false),

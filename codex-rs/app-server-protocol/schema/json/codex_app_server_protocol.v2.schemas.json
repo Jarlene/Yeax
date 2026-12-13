@@ -20080,6 +20080,26 @@
           "type": "object"
         },
         {
+          "properties": {
+            "method": {
+              "enum": [
+                "workflow/updated"
+              ],
+              "title": "Workflow/updatedNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/WorkflowUpdatedNotification"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Workflow/updatedNotification",
+          "type": "object"
+        },
+        {
           "description": "Notifies the user of world-writable directories on Windows, which cannot be protected by the sandbox.",
           "properties": {
             "method": {
@@ -28893,6 +28913,231 @@
         "samplePaths"
       ],
       "title": "WindowsWorldWritableWarningNotification",
+      "type": "object"
+    },
+    "WorkflowAgentInfo": {
+      "properties": {
+        "activity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "contextTokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "contextWindow": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "durationMs": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "type": "string"
+        },
+        "tokensUsed": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "agentId",
+        "durationMs",
+        "label",
+        "state",
+        "tokensUsed"
+      ],
+      "type": "object"
+    },
+    "WorkflowPhaseInfo": {
+      "properties": {
+        "state": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "title"
+      ],
+      "type": "object"
+    },
+    "WorkflowUpdatedNotification": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Experimental snapshot notification for `workflow/updated`.",
+      "properties": {
+        "activeAgents": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "agentBudget": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "agentUsageIncomplete": {
+          "type": "boolean"
+        },
+        "agents": {
+          "items": {
+            "$ref": "#/definitions/WorkflowAgentInfo"
+          },
+          "type": "array"
+        },
+        "agentsRemaining": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "agentsReserved": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "agentsUsed": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "currentAgentLabel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "currentPhase": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "degradedFields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "elapsedMs": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "foreground": {
+          "type": "boolean"
+        },
+        "lastEvent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastEventDetail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastEventTimestamp": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "pauseMessage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phases": {
+          "items": {
+            "$ref": "#/definitions/WorkflowPhaseInfo"
+          },
+          "type": "array"
+        },
+        "resultSummary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "activeAgents",
+        "agentUsageIncomplete",
+        "agents",
+        "agentsRemaining",
+        "agentsReserved",
+        "agentsUsed",
+        "degradedFields",
+        "elapsedMs",
+        "foreground",
+        "name",
+        "objective",
+        "phases",
+        "revision",
+        "runId",
+        "status",
+        "threadId"
+      ],
+      "title": "WorkflowUpdatedNotification",
       "type": "object"
     },
     "WorkspaceMessage": {

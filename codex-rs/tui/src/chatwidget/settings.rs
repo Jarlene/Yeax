@@ -180,6 +180,9 @@ impl ChatWidget {
             self.sync_plugins_command_enabled();
             self.refresh_plugin_mentions();
         }
+        if feature == Feature::Workflows {
+            self.sync_workflow_command_enabled();
+        }
         if feature == Feature::Goals {
             self.sync_goal_command_enabled();
             if !enabled {
@@ -451,6 +454,11 @@ impl ChatWidget {
     pub(super) fn sync_goal_command_enabled(&mut self) {
         self.bottom_pane
             .set_goal_command_enabled(self.config.features.enabled(Feature::Goals));
+    }
+
+    pub(super) fn sync_workflow_command_enabled(&mut self) {
+        self.bottom_pane
+            .set_workflow_command_enabled(self.config.features.enabled(Feature::Workflows));
     }
 
     pub(super) fn sync_mentions_v2_enabled(&mut self) {

@@ -1330,6 +1330,71 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
 }
 
 #[tokio::test]
+async fn workflow_revisions_replace_only_the_matching_history_card() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let initial = app.transcript_cells.len();
+    for (run_id, status) in [
+        ("alpha", "active"),
+        ("alpha", "paused"),
+        ("beta", "active"),
+        ("alpha", "complete"),
+    ] {
+        let mut cell = crate::history_cell::WorkflowHistoryCell::from_strings(vec![status.into()]);
+        cell.run_id = Some(run_id.into());
+        app.insert_history_cell(&mut tui, Box::new(cell));
+    }
+    assert_eq!(app.transcript_cells.len(), initial + 2);
+    assert_eq!(
+        app.transcript_cells[initial].raw_lines()[0].to_string(),
+        "complete"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_history_batch_is_delivered_without_replay_buffering() -> Result<()> {
+    let mut app = make_test_app().await;
+    let thread_id = ThreadId::new();
+    app.thread_event_channels
+        .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 4));
+    app.set_thread_active(thread_id, /*active*/ true).await;
+
+    let cursor = codex_message_history::HistoryBatchCursor::new(/*end_offset*/ 1);
+    let event = HistoryLookupResponse::Batch {
+        cursor,
+        log_id: 1,
+        entries: vec![HistoryBatchEntryResponse {
+            offset: 1,
+            entry: Some("history entry".to_string()),
+        }],
+        next_older_cursor: Some(codex_message_history::HistoryBatchCursor::new(
+            /*end_offset*/ 0,
+        )),
+    };
+    app.enqueue_thread_history_entry_response(thread_id, event.clone())
+        .await?;
+
+    let channel = app
+        .thread_event_channels
+        .get_mut(&thread_id)
+        .expect("missing thread channel");
+    assert!(channel.store.lock().await.buffer.is_empty());
+    let mut receiver = channel.receiver.take().expect("missing receiver");
+    let delivered = time::timeout(Duration::from_millis(50), receiver.recv())
+        .await
+        .expect("timed out waiting for history batch")
+        .expect("missing history batch");
+    let ThreadBufferedEvent::HistoryEntryResponse(delivered) = delivered else {
+        panic!("expected history batch response");
+    };
+    assert_eq!(delivered, event);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn replay_thread_snapshot_renders_only_retained_agent_message_deltas() {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
@@ -9144,6 +9209,7 @@ async fn make_test_app() -> Box<App> {
         runtime_approvals_reviewer_override: None,
         runtime_permission_profile_override: None,
         file_search,
+        workflow_cards: crate::history_cell::WorkflowCardStore::default(),
         conversation_frame: Default::default(),
         overlay: None,
         retained_analytics: None,
@@ -9257,6 +9323,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             runtime_approvals_reviewer_override: None,
             runtime_permission_profile_override: None,
             file_search,
+            workflow_cards: crate::history_cell::WorkflowCardStore::default(),
             conversation_frame: Default::default(),
             overlay: None,
             retained_analytics: None,

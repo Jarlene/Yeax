@@ -1615,6 +1615,9 @@
             "windows_sandbox_service": {
               "type": "boolean"
             },
+            "workflows": {
+              "type": "boolean"
+            },
             "workspace_dependencies": {
               "type": "boolean"
             },
@@ -8315,6 +8318,34 @@
         }
       ]
     },
+    "WorkflowConfigToml": {
+      "additionalProperties": false,
+      "description": "P1 workflow tuning knobs. All fields are optional and fall back to the defaults above; the hard upper bounds match the engine constants.",
+      "properties": {
+        "default_agent_budget": {
+          "description": "Default agent-call budget per run (1..=1024).",
+          "format": "uint64",
+          "maximum": 1024.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max_active_runs": {
+          "description": "Maximum active runs per session (1..=4).",
+          "format": "uint8",
+          "maximum": 4.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max_concurrent_agents": {
+          "description": "Maximum concurrently running child agents (1..=1024).",
+          "format": "uint16",
+          "maximum": 1024.0,
+          "minimum": 1.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "WorkspaceRootsToml": {
       "type": "object"
     }
@@ -9297,6 +9328,9 @@
         "windows_sandbox_service": {
           "type": "boolean"
         },
+        "workflows": {
+          "type": "boolean"
+        },
         "workspace_dependencies": {
           "type": "boolean"
         },
@@ -9807,6 +9841,15 @@
       ],
       "default": null,
       "description": "Windows-specific configuration."
+    },
+    "workflow": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/WorkflowConfigToml"
+        }
+      ],
+      "default": null,
+      "description": "Optional P1 tuning knobs for the workflow subsystem."
     }
   },
   "title": "ConfigToml",

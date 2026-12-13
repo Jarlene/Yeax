@@ -257,6 +257,16 @@ pub(crate) async fn run_turn(
             Ok(_) => Err(unsupported_uploaded_audio_error()),
         };
     }
+    // Restored sessions may have finished workflows even before opening the dashboard.
+    if sess.workflow_manager.get().is_none()
+        && !turn_context.session_source.is_non_root_agent()
+        && turn_context.config.features.enabled(Feature::Workflows)
+        && let Ok(paths) = sess.workflow_paths().await
+        && paths.manifest_path().is_file()
+        && let Err(error) = crate::workflow::manager_for_session(&sess).await
+    {
+        tracing::warn!(%error,"could not restore workflow notifications");
+    }
     let auto_compaction_enabled = sess.allows_auto_compaction();
     let auto_summarization_enabled =
         auto_compaction_enabled && !turn_context.config.features.enabled(Feature::TokenBudget);
@@ -508,7 +518,29 @@ pub(crate) async fn run_turn(
         realtime_active: Some(turn_context.realtime_active),
     }))
     .await;
-    for response_item in injection_items {
+    let reminder = if turn_context.config.features.enabled(Feature::Workflows)
+        && !turn_context.session_source.is_non_root_agent()
+    {
+        sess.workflow_manager
+            .get()
+            .and_then(|manager| manager.status_reminder())
+            .and_then(|text| {
+                // Script metadata and agent labels are data, never developer instructions.
+                let root = codex_protocol::AgentPath::root();
+                let sender = root.join("workflow").ok()?;
+                Some(ContextualUserFragment::into(
+                    crate::context::InterAgentMessage::new(
+                        crate::context::InterAgentMessageType::Message,
+                        root,
+                        sender,
+                        text,
+                    ),
+                ))
+            })
+    } else {
+        None
+    };
+    for response_item in injection_items.into_iter().chain(reminder) {
         sess.record_conversation_items(
             &turn_context,
             &first_step_context.settings.model_info,
@@ -2190,11 +2222,17 @@ pub(super) fn collect_explicit_app_ids_from_skill_items(
 
 #[instrument(level = "trace", skip_all)]
 pub(crate) fn build_prompt(
-    input: Vec<ResponseItem>,
+    mut input: Vec<ResponseItem>,
     step_context: &StepContext,
-    base_instructions: BaseInstructions,
+    mut base_instructions: BaseInstructions,
     incremental_tools: bool,
 ) -> Prompt {
+    super::workflow_prompt::restrict(
+        &mut input,
+        &mut base_instructions,
+        step_context,
+        incremental_tools,
+    );
     let turn_context = &step_context.turn;
     Prompt {
         input,
@@ -3003,7 +3041,8 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
         | EventMsg::CollabCloseEnd(_)
         | EventMsg::CollabResumeBegin(_)
         | EventMsg::CollabResumeEnd(_)
-        | EventMsg::SubAgentActivity(_) => None,
+        | EventMsg::SubAgentActivity(_)
+        | EventMsg::WorkflowUpdated(_) => None,
     }
 }
 

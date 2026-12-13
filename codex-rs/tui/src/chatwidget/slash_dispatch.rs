@@ -90,6 +90,25 @@ impl ChatWidget {
         self.bottom_pane.record_pending_slash_command_history();
     }
 
+    pub(crate) fn set_workflow_catalog(
+        &mut self,
+        catalog: &[codex_app_server_protocol::WorkflowCatalogEntry],
+    ) {
+        self.bottom_pane.set_workflow_catalog(catalog);
+    }
+
+    fn dispatch_workflow_command(&mut self, command: crate::app::workflows::WorkflowCommand) {
+        let Some(thread_id) = self.thread_id else {
+            self.add_info_message(
+                "The session must start before you can use workflows.".to_string(),
+                None,
+            );
+            return;
+        };
+        self.app_event_tx
+            .send(AppEvent::WorkflowCommand { thread_id, command });
+    }
+
     pub(super) fn handle_service_tier_command_dispatch(&mut self, command: ServiceTierCommand) {
         if self.active_side_conversation {
             self.add_error_message(format!(
@@ -701,6 +720,15 @@ impl ChatWidget {
                     );
                 }
             }
+            SlashCommand::DeepResearch => {
+                self.add_info_message("Usage: /deep-research <query>".to_string(), None);
+            }
+            SlashCommand::Workflow => {
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Overview);
+            }
+            SlashCommand::Workflows => {
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Catalog);
+            }
             SlashCommand::TestApproval => {
                 use std::collections::HashMap;
 
@@ -1241,6 +1269,27 @@ impl ChatWidget {
             SlashCommand::Pets if !trimmed.is_empty() => {
                 self.select_pet_by_id(args);
             }
+            SlashCommand::DeepResearch if !trimmed.is_empty() => {
+                match crate::app::workflows::parse_workflow_command(&format!(
+                    "deep-research {trimmed}"
+                )) {
+                    Ok(command) => self.dispatch_workflow_command(command),
+                    Err(error) => self.add_error_message(error.to_string()),
+                }
+                self.append_message_history_entry(format!("/deep-research {trimmed}"));
+            }
+            SlashCommand::Workflow => {
+                match crate::app::workflows::parse_workflow_command(trimmed) {
+                    Ok(command) => {
+                        self.dispatch_workflow_command(command);
+                        self.append_message_history_entry(format!("/workflow {trimmed}"));
+                    }
+                    Err(error) => self.add_error_message(error.to_string()),
+                }
+            }
+            SlashCommand::Workflows => {
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Catalog);
+            }
             _ => self.dispatch_command_from_source(cmd, source),
         }
         if source == SlashCommandDispatchSource::Live && cmd != SlashCommand::Goal {
@@ -1387,6 +1436,7 @@ impl ChatWidget {
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
             token_activity_command_enabled: self.has_codex_backend_auth,
             goal_command_enabled: self.config.features.enabled(Feature::Goals),
+            workflow_command_enabled: self.config.features.enabled(Feature::Workflows),
             persistent_command_description: self.persistent_command_description(),
             pets_command_enabled: self.pets_enabled(),
             dots_enabled: self.config.features.enabled(Feature::TuiDots),
@@ -1495,8 +1545,36 @@ impl ChatWidget {
             | SlashCommand::Config
             | SlashCommand::Theme
             | SlashCommand::Tui
-            | SlashCommand::Pets => QueueDrain::Stop,
+            | SlashCommand::Pets
+            | SlashCommand::Workflow
+            | SlashCommand::DeepResearch
+            | SlashCommand::Workflows => QueueDrain::Stop,
         }
+    }
+
+    fn slash_command_args_elements(
+        rest: &str,
+        rest_offset: usize,
+        text_elements: &[TextElement],
+    ) -> Vec<TextElement> {
+        if rest.is_empty() || text_elements.is_empty() {
+            return Vec::new();
+        }
+        text_elements
+            .iter()
+            .filter_map(|elem| {
+                if elem.byte_range.end <= rest_offset {
+                    return None;
+                }
+                let start = elem.byte_range.start.saturating_sub(rest_offset);
+                let mut end = elem.byte_range.end.saturating_sub(rest_offset);
+                if start >= rest.len() {
+                    return None;
+                }
+                end = end.min(rest.len());
+                (start < end).then_some(elem.map_range(|_| ByteRange { start, end }))
+            })
+            .collect()
     }
 
     fn ensure_slash_command_allowed_in_side_conversation(&mut self, cmd: SlashCommand) -> bool {

@@ -1268,6 +1268,7 @@ See the Codex keymap documentation for supported actions and examples."
             runtime_approvals_reviewer_override: None,
             runtime_permission_profile_override: None,
             file_search,
+            workflow_cards: crate::history_cell::WorkflowCardStore::default(),
             enhanced_keys_supported,
             keymap: runtime_keymap,
             key_chord_matcher: KeyChordMatcher::default(),

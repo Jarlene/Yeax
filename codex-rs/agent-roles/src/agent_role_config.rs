@@ -20,6 +20,7 @@ pub struct AgentRoleConfig {
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct RawAgentRoleFileToml {
+    capability_mode: Option<String>,
     name: Option<String>,
     description: Option<String>,
     nickname_candidates: Option<Vec<String>>,
@@ -29,6 +30,8 @@ struct RawAgentRoleFileToml {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedAgentRoleFile {
+    /// Maximum tool access when this role is used by a workflow.
+    pub capability_mode: Option<String>,
     pub role_name: String,
     pub description: Option<String>,
     pub nickname_candidates: Option<Vec<String>>,
@@ -109,7 +112,10 @@ pub fn parse_agent_role_file_contents(
     config_table.remove("description");
     config_table.remove("nickname_candidates");
 
+    config_table.remove("capability_mode");
+
     Ok(ResolvedAgentRoleFile {
+        capability_mode: parsed.capability_mode,
         role_name,
         description,
         nickname_candidates,

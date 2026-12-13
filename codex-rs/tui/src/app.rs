@@ -341,6 +341,7 @@ mod voice_owner;
 #[cfg(test)]
 #[path = "app/warnings_tests.rs"]
 mod warnings_tests;
+pub(crate) mod workflows;
 mod working_directory;
 mod workspace_hud;
 
@@ -630,6 +631,9 @@ pub(crate) struct App {
     runtime_permission_profile_override: Option<RuntimePermissionProfileOverride>,
 
     pub(crate) file_search: FileSearchManager,
+
+    /// Session-local workflow card state; the app-server remains the source of truth.
+    pub(crate) workflow_cards: crate::history_cell::WorkflowCardStore,
 
     conversation_frame: owned_transcript::ConversationFrame,
 
@@ -1539,6 +1543,7 @@ impl App {
                         self.rebuild_transcript_after_backtrack(tui, screen_size.into())?;
                         self.backtrack_render_pending = false;
                     }
+                    self.hydrate_workflows_if_needed(app_server);
                     self.chat_widget.maybe_post_pending_notification(tui);
                     if self
                         .chat_widget

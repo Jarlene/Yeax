@@ -427,6 +427,7 @@ impl ChatWidget {
         widget.sync_worktrees_enabled();
         widget.sync_plugins_command_enabled();
         widget.sync_goal_command_enabled();
+        widget.sync_workflow_command_enabled();
         widget.sync_pets_enabled();
         widget
             .bottom_pane

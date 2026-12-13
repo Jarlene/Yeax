@@ -38,6 +38,7 @@ const COMMAND_COLUMN_WIDTH: ColumnWidthConfig = ColumnWidthConfig::new(
 pub(crate) enum CommandItem {
     Builtin(SlashCommand),
     ServiceTier(ServiceTierCommand),
+    Workflow(codex_app_server_protocol::WorkflowCatalogEntry),
 }
 
 pub(crate) struct CommandPopup {
@@ -60,6 +61,7 @@ pub(crate) struct CommandPopupFlags {
     pub(crate) service_tier_commands_enabled: bool,
     pub(crate) daybreak_command_description: Option<&'static str>,
     pub(crate) goal_command_enabled: bool,
+    pub(crate) workflow_command_enabled: bool,
     pub(crate) persistent_command_description: Option<&'static str>,
     pub(crate) pets_command_enabled: bool,
     pub(crate) dots_enabled: bool,
@@ -79,6 +81,7 @@ impl From<CommandPopupFlags> for BuiltinCommandFlags {
             service_tier_commands_enabled: value.service_tier_commands_enabled,
             daybreak_command_description: value.daybreak_command_description,
             goal_command_enabled: value.goal_command_enabled,
+            workflow_command_enabled: value.workflow_command_enabled,
             persistent_command_description: value.persistent_command_description,
             pets_command_enabled: value.pets_command_enabled,
             dots_enabled: value.dots_enabled,
@@ -132,6 +135,17 @@ impl CommandPopup {
             state: ScrollState::new(),
             persistent_command_description: flags.persistent_command_description,
             daybreak_command_description: flags.daybreak_command_description,
+        }
+    }
+
+    pub(super) fn add_workflows(
+        &mut self,
+        entries: &[codex_app_server_protocol::WorkflowCatalogEntry],
+    ) {
+        for entry in entries {
+            if !self.commands.iter().any(|cmd| cmd.command() == entry.name) {
+                self.commands.push(CommandItem::Workflow(entry.clone()));
+            }
         }
     }
 
@@ -365,6 +379,7 @@ impl CommandItem {
         match self {
             Self::Builtin(cmd) => cmd.command(),
             Self::ServiceTier(command) => &command.name,
+            Self::Workflow(entry) => &entry.name,
         }
     }
 
@@ -372,6 +387,7 @@ impl CommandItem {
         match self {
             Self::Builtin(cmd) => cmd.description(),
             Self::ServiceTier(command) => &command.description,
+            Self::Workflow(entry) => &entry.description,
         }
     }
 }
@@ -446,7 +462,7 @@ mod tests {
         let matches = popup.filtered_items();
         let has_init = matches.iter().any(|item| match item {
             CommandItem::Builtin(cmd) => cmd.command() == "init",
-            CommandItem::ServiceTier(_) => false,
+            CommandItem::ServiceTier(_) | CommandItem::Workflow(_) => false,
         });
         assert!(
             has_init,
@@ -467,6 +483,7 @@ mod tests {
             Some(CommandItem::ServiceTier(command)) => {
                 panic!("expected init command, got service tier {command:?}")
             }
+            Some(CommandItem::Workflow(_)) => panic!("unexpected workflow"),
             None => panic!("expected a selected command for exact match"),
         }
     }
@@ -481,6 +498,7 @@ mod tests {
             Some(CommandItem::ServiceTier(command)) => {
                 panic!("expected model command, got service tier {command:?}")
             }
+            Some(CommandItem::Workflow(_)) => panic!("unexpected workflow"),
             None => panic!("expected at least one match for '/mo'"),
         }
     }
@@ -574,6 +592,7 @@ mod tests {
             .map(|item| match item {
                 CommandItem::Builtin(cmd) => cmd.command().to_string(),
                 CommandItem::ServiceTier(command) => command.name,
+                CommandItem::Workflow(entry) => entry.name,
             })
             .collect();
         assert_eq!(
@@ -642,6 +661,7 @@ mod tests {
             .map(|item| match item {
                 CommandItem::Builtin(cmd) => cmd.command().to_string(),
                 CommandItem::ServiceTier(command) => command.name,
+                CommandItem::Workflow(entry) => entry.name,
             })
             .collect();
         assert!(
@@ -745,6 +765,7 @@ mod tests {
             .map(|item| match item {
                 CommandItem::Builtin(cmd) => cmd.command().to_string(),
                 CommandItem::ServiceTier(command) => command.name,
+                CommandItem::Workflow(entry) => entry.name,
             })
             .collect();
         assert!(
@@ -765,6 +786,7 @@ mod tests {
                 service_tier_commands_enabled: false,
                 daybreak_command_description: None,
                 goal_command_enabled: false,
+                workflow_command_enabled: false,
                 persistent_command_description: None,
                 pets_command_enabled: false,
                 dots_enabled: false,
@@ -795,6 +817,7 @@ mod tests {
             .map(|item| match item {
                 CommandItem::Builtin(cmd) => cmd.command().to_string(),
                 CommandItem::ServiceTier(command) => command.name,
+                CommandItem::Workflow(entry) => entry.name,
             })
             .collect();
 

@@ -2306,6 +2306,31 @@ impl App {
             AppEvent::ClearThreadGoal { thread_id } => {
                 self.clear_thread_goal(app_server, thread_id).await;
             }
+            AppEvent::WorkflowHydrated { thread_id, response } => {
+                self.apply_restored_workflows(thread_id, response);
+            }
+            AppEvent::WorkflowComplete(text) => {
+                if let Some(thread_id) = self.chat_widget.thread_id() {
+                    self.handle_workflow_command(app_server, thread_id, super::workflows::WorkflowCommand::Complete(text)).await;
+                }
+            }
+            AppEvent::WorkflowApplyCompletion { original, replacement } => {
+                if self.chat_widget.composer_text_with_pending() == original {
+                    self.chat_widget.apply_external_edit(replacement);
+                }
+            }
+            AppEvent::WorkflowDraft(text) => {
+                if self.chat_widget.composer_is_empty() {
+                    self.chat_widget.restore_user_message_to_composer(text.into());
+                }
+            }
+            AppEvent::WorkflowAgentTranscript { thread_id, run_id, agent_id } => {
+                self.open_workflow_agent(tui, app_server, thread_id, &run_id, agent_id);
+            }
+            AppEvent::WorkflowCommand { thread_id, command } => {
+                self.handle_workflow_command(app_server, thread_id, command)
+                    .await;
+            }
             AppEvent::SendAddCreditsNudgeEmail { credit_type } => {
                 if let Some(request_id) = self
                     .chat_widget

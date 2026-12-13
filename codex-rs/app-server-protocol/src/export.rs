@@ -69,6 +69,8 @@ const EXPERIMENTAL_CLIENT_METHOD_DEPENDENCY_TYPES: &[&str] = &[
     "UserVerificationInvalidRequestReason",
     "UserVerificationRpcError",
     "UserVerificationUnavailableReason",
+    "WorkflowCatalogEntry",
+    "WorkflowRunSummary",
 ];
 const SPECIAL_DEFINITIONS: &[&str] = &[
     "ClientNotification",
