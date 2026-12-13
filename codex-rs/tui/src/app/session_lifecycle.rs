@@ -221,7 +221,7 @@ impl App {
         // Keep actionable approvals accessible even when grouped under a run.
         threads.retain(|(id, _)| {
             pending.contains(id)
-                || Some(*id) == self.active_thread_id
+                || Some(*id) == self.active_thread_id()
                 || !children.contains(id.to_string().as_str())
         });
         threads.sort_by_key(|(id, _)| !pending.contains(id));

@@ -337,12 +337,6 @@ impl CommandPopup {
             .filter(|item| self.unavailable_reason(item).is_none())
     }
 
-    fn is_unavailable(&self, item: &CommandItem) -> bool {
-        self.side_conversation_active
-            && match item {
-                CommandItem::Builtin(cmd) => !cmd.available_in_side_conversation(),
-                CommandItem::ServiceTier(_) | CommandItem::Workflow(_) => true,
-            }
     /// Find an unhighlighted shutdown command eligible for text completion only.
     pub(super) fn unselected_tab_completion(&self, items: &[CommandItem]) -> Option<CommandItem> {
         let [item] = items else {

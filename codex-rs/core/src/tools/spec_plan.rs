@@ -190,6 +190,7 @@ pub(crate) fn build_tool_router(
         None => Arc::clone(&session.tool_policy),
     };
     let mut registry = ToolRegistry::with_tool_policy(Arc::clone(&tool_policy));
+    let restricted = restricted_workflow_mode(turn_context).is_some();
     if tool_policy.dynamic_tools_only {
         // Removing a built-in at runtime could expose a previously shadowed client handler.
         if !session.tool_policy.dynamic_tools_only {
@@ -198,7 +199,9 @@ pub(crate) fn build_tool_router(
             )
             .into());
         }
-        append_dynamic_tool_runtimes(dynamic_tools, &mut registry);
+        if !restricted {
+            append_dynamic_tool_runtimes(dynamic_tools, &mut registry);
+        }
         return assemble_tool_router(
             turn_context,
             model_info,
@@ -222,8 +225,6 @@ pub(crate) fn build_tool_router(
     };
     add_core_tool_sources(&context, &mut registry);
 
-    let restricted = restricted_workflow_mode(turn_context).is_some();
-    let search = step_store.get::<crate::model_search::ModelSearch>();
     if !restricted {
         let registered_mcp_tools = session.services.mcp_handler_cache.append_mcp_tools(
             mcp,
@@ -242,22 +243,6 @@ pub(crate) fn build_tool_router(
             &mut registry,
         );
     }
-    let registered_mcp_tools = session.services.mcp_handler_cache.append_mcp_tools(
-        mcp,
-        &turn_context.config,
-        apps_enabled,
-        &mcp.config().mcp_server_catalog,
-        model_info.supports_search_tool,
-        session.services.mcp_manager.shared_definitions(),
-        &mut registry,
-    );
-    apply_mcp_tool_exposure_policy(
-        turn_context,
-        model_info,
-        mcp,
-        &registered_mcp_tools,
-        &mut registry,
-    );
     let suppress_native = suppress_native_search(turn_context, apps_enabled);
     let standalone_web_search_tool = append_extension_tool_executors(
         turn_context,
@@ -479,7 +464,7 @@ pub(crate) fn append_source_tools(
     extension_tool_executors: impl IntoIterator<Item = Arc<dyn ToolExecutor>>,
     dynamic_tools: &[DynamicToolSpec],
 ) -> Vec<ToolSpec> {
-   if restricted_workflow_mode(turn_context).is_none() {
+    if restricted_workflow_mode(turn_context).is_none() {
         for tool in mcp_tools {
             registry.register_external_with_exposure(tool.runtime, tool.exposure);
         }
@@ -1821,10 +1806,6 @@ fn add_core_utility_tools(
         registry.add(WorkflowHandler::new(&turn_context.config));
     }
 
-    if features.enabled(Feature::Workflows) && !turn_context.session_source.is_non_root_agent() {
-        registry.add(WorkflowHandler::new(&turn_context.config));
-    }
-
     if turn_context.supports_elicitation()
         && tool_suggest_enabled(turn_context)
         && let Some(candidates) = context
@@ -1856,7 +1837,12 @@ fn add_core_utility_tools(
         registry.add(TestSyncHandler);
     }
 
-    if features.enabled(Feature::ViewImage) {
+    add_view_image_tool(context, registry);
+}
+
+fn add_view_image_tool(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistry) {
+    let turn_context = context.turn_context;
+    if turn_context.config.features.enabled(Feature::ViewImage) {
         registry.add(ViewImageHandler::new(ViewImageToolOptions {
             can_request_original_image_detail: can_request_original_image_detail(
                 context.model_info,

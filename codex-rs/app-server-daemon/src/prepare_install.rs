@@ -17,6 +17,16 @@ use crate::install_lock::acquire_install_lock;
 use crate::managed_install;
 use crate::settings::DaemonSettings;
 
+/// No installed daemon or local CLI package is available for automatic startup.
+#[derive(Debug)]
+pub struct MissingLocalPackage;
+
+impl std::fmt::Display for MissingLocalPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this CLI has no complete local package; install a packaged Codex CLI or use the standalone installer")
+    }
+}
+
 /// The complete CLI package offered for a daemon installation.
 pub struct InstallRequest {
     pub source: PathBuf,
@@ -155,9 +165,7 @@ async fn prepare_from_package(
         mode == InstallMode::Replace || (previous_link.is_none() && !installed),
         "daemon selection changed; retry the command"
     );
-    let source = source.context(
-        "this CLI has no complete local package; install a packaged Codex CLI or use the standalone installer",
-    )?;
+    let source = source.context(MissingLocalPackage)?;
     anyhow::ensure!(
         !root.canonicalize()?.starts_with(source.canonicalize()?),
         "CODEX_HOME must be outside the source CLI package"

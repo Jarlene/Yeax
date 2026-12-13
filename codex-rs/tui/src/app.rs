@@ -635,10 +635,6 @@ pub(crate) struct App {
     /// Session-local workflow card state; the app-server remains the source of truth.
     pub(crate) workflow_cards: crate::history_cell::WorkflowCardStore,
 
-    pub(crate) transcript_cells: Vec<Arc<dyn HistoryCell>>,
-    native_history: native_history::NativeHistory,
-    turn_tips: turn_tips::TurnTips,
-    pub(crate) transcript_view: crate::transcript_view::TranscriptView,
     conversation_frame: owned_transcript::ConversationFrame,
 
     // Alternate-screen overlays: transcript, diff, and analytics.

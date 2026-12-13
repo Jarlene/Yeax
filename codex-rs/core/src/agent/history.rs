@@ -442,7 +442,11 @@ pub(super) async fn prepare_forked_history(
 
     let multi_agent_v2_usage_hint_texts_to_filter: Vec<String> =
         if multi_agent_version.uses_v2_runtime() {
-            let parent_config = parent_thread.session.get_config().await;
+            let live_config = match &parent_thread {
+                Some(parent) => Some(parent.session.get_config().await),
+                None => None,
+            };
+            let parent_config = live_config.as_deref().unwrap_or(config);
             let parent_usage_hints = resolve_usage_hints(
                 &parent_config.multi_agent_v2,
                 ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
@@ -596,11 +600,13 @@ pub(super) async fn prepare_forked_history(
                     &config.multi_agent_v2,
                     ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
                     !config.update_plan_enabled,
-                    parent_thread
-                        .session
-                        .services
-                        .local_agent_runtime
-                        .subagent_limit_override(),
+                    parent_thread.as_ref().and_then(|parent| {
+                        parent
+                            .session
+                            .services
+                            .local_agent_runtime
+                            .subagent_limit_override()
+                    }),
                     config.features.enabled(Feature::ConfigTools),
                 )
                 .subagent

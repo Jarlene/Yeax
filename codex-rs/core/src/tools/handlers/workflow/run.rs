@@ -189,10 +189,7 @@ impl ToolExecutor<ToolInvocation> for WorkflowHandler {
         ToolExposure::Direct
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let ToolInvocation {
                 session,
@@ -225,7 +222,8 @@ impl ToolExecutor<ToolInvocation> for WorkflowHandler {
             // `turn.cwd` copy is deprecated.
             let cwd = turn
                 .initial_environments
-                .primary()
+                .turn_environments()
+                .next()
                 .map(|environment| environment.cwd().to_path_buf())
                 .unwrap_or_else(|| turn.config.cwd.to_path_buf());
             let prepared = RequestService::new(

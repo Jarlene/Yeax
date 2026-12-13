@@ -89,7 +89,7 @@ async fn prepare_spawn_inputs(
         .multi_agent_version()
         .ok_or_else(|| CodexErr::InvalidRequest("missing invoking agent version".into()))?;
     let (initial_history, history_mode, dynamic_tools) = if options.fork_mode.is_some() {
-               let mut history_source = source.clone();
+        let mut history_source = source.clone();
         if let Some((previous, _)) = resume_from
             && let codex_protocol::protocol::SessionSource::SubAgent(
                 codex_protocol::protocol::SubAgentSource::ThreadSpawn {
@@ -135,9 +135,16 @@ async fn prepare_spawn_inputs(
             }
             *parent_thread_id = previous;
         }
-        let (history, mode) = prepare_forked_history(&state, &source, &options, &config, version)
-            .await
-            .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
+        let (history, mode) = prepare_forked_history(
+            &state,
+            &history_source,
+            &options,
+            &config,
+            version,
+            resume_from.map(|(_, mode)| mode),
+        )
+        .await
+        .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
         (history, mode, Vec::new())
     } else {
         let (mode, tools) = fresh_child_history_and_tools(parent, &config, version).await;

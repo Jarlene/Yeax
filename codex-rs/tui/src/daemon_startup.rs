@@ -177,9 +177,9 @@ pub(super) async fn compatibility_warning(
         let client = app_server_connection::connect(target)
             .await
             .map_err(|_| "could not connect to check daemon feature settings".to_string())?;
-        if requested.is_empty() {
+        if requested.is_empty() && !check_workflows {
             let _ = client.shutdown().await;
-            return Ok(());
+            return Ok(None);
         }
         // Both legacy managed config and current requirements override CLI flags.
         let layers = crate::config_update::read_effective_config_if_supported(
