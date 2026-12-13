@@ -158,6 +158,7 @@ impl WorkflowRunRunner for EngineRunner {
                     agent_type: None,
                     model: None,
                     reasoning_effort: None,
+                    service_tier: None,
                 },
             ))
             .await
@@ -437,6 +438,7 @@ impl AgentSpawner for Spawner {
                         agent_type: role,
                         model,
                         reasoning_effort: effort,
+                        service_tier: None,
                     },
                 )
                 .await
@@ -549,6 +551,7 @@ impl AgentSpawner for Spawner {
                 input: AgentInput::Message {
                     message: AgentMessage::Plaintext(prompt),
                     mode: MessageDeliveryMode::TriggerTurn,
+                    source_tool_call_id: None,
                 },
                 start_options: TurnStartOptions::default(),
             });
@@ -621,6 +624,7 @@ impl AgentSpawner for Spawner {
                                     contract.retry_prompt(&[error.to_string()]),
                                 ),
                                 mode: MessageDeliveryMode::TriggerTurn,
+                                source_tool_call_id: None,
                             },
                             start_options: TurnStartOptions::default(),
                         });

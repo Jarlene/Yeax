@@ -718,6 +718,7 @@ pub(super) async fn run_main_inner(
         daemon_exclusion = Some(daemon_startup::WSL_DRVFS_EXCLUSION);
     }
     let mut managed_daemon = false;
+    let mut fallback_reason = "this Windows launcher";
     if auto_start_daemon && daemon_exclusion.is_none() {
         let output = startup_draft
             .run_until(async {
@@ -730,6 +731,14 @@ pub(super) async fn run_main_inner(
                 daemon_telemetry::record_start(&config, &result).await;
                 match result.map_err(|err| err.error) {
                     Ok(output) => Ok(Some(output)),
+                    Err(err)
+                        if !cli.agents_overview
+                            && matches!(&app_server_target, AppServerTarget::Embedded)
+                            && err.is::<codex_app_server_daemon::MissingLocalPackage>() =>
+                    {
+                        fallback_reason = "unpackaged local CLI";
+                        Ok(None)
+                    }
                     #[cfg(windows)]
                     Err(err) if err.is::<codex_app_server_daemon::DetachedLaunchRestricted>() => {
                         Ok(None)
@@ -751,7 +760,7 @@ pub(super) async fn run_main_inner(
             };
         } else {
             app_server_target = AppServerTarget::Embedded;
-            daemon_exclusion = Some("this Windows launcher");
+            daemon_exclusion = Some(fallback_reason);
         }
     }
     let compatibility_warning = daemon_recovery::check(

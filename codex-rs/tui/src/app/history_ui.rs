@@ -66,7 +66,7 @@ impl ThreadView {
             return;
         }
         let is_session_header = cell.as_any().is::<history_cell::SessionInfoCell>();
-       // A run has one retained card even when unrelated cells arrive between revisions.
+        // A run has one retained card even when unrelated cells arrive between revisions.
         if let Some(run_id) = cell
             .as_any()
             .downcast_ref::<history_cell::WorkflowHistoryCell>()
@@ -77,42 +77,14 @@ impl ThreadView {
                     .is_some_and(|card| card.run_id.as_ref() == Some(run_id))
             })
         {
-            let previous = Arc::clone(&self.transcript_cells[index]);
-            let updated = &cell;
-            if self.native_history.contains(&previous) {
-                self.native_history
-                    .consolidate(std::slice::from_ref(&previous), updated);
-            } else if !tui.is_owned_screen()
-                && self.overlay.is_none()
-                && let Some(tail) = &self.last_rendered_history_tail
-                && tail.cell.ptr_eq(&Arc::downgrade(&previous))
-            {
-                let width = self
-                    .chat_widget
-                    .history_wrap_width(tui.terminal.last_known_screen_size.width);
-                let lines = updated.display_hyperlink_lines_for_mode(
-                    width,
-                    self.chat_widget.history_render_mode(),
-                );
-                if tui
-                    .replace_visible_history_tail(
-                        &tail.lines,
-                        &lines,
-                        self.history_line_wrap_policy(),
-                    )
-                    .unwrap_or(false)
-                {
-                    self.last_rendered_history_tail = Some(RenderedHistoryTail {
-                        cell: Arc::downgrade(updated),
-                        lines,
-                    });
-                }
-            }
-            self.transcript_cells[index] = cell;
-            if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
+            let updated: Arc<dyn HistoryCell> = cell.into();
+            self.consolidate_history_range(output, index..index + 1, &updated);
+            self.transcript_cells[index] = updated;
+            if let Some(Overlay::Transcript(overlay)) = &mut output.overlay {
                 overlay.replace_cells(self.transcript_cells.clone());
             }
-            tui.frame_requester().schedule_frame();
+            output.refresh_backtrack = self.backtrack.overlay_preview_active;
+            output.redraw = true;
             return;
         }
         self.append_history_cell(output, cell.into());

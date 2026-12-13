@@ -1121,23 +1121,6 @@ impl ChatComposer {
         self.update_slash_command_catalog(|composer| composer.workflow_command_enabled = enabled);
     }
 
-    pub(super) fn set_workflow_catalog(
-        &mut self,
-        catalog: &[codex_app_server_protocol::WorkflowCatalogEntry],
-    ) {
-        if self.workflow_catalog == catalog {
-            return;
-        }
-        if matches!(self.popups.active, ActivePopup::Command(_)) {
-            self.popups.active = ActivePopup::None;
-        }
-        self.update_slash_command_catalog(|composer| composer.workflow_catalog = catalog.to_vec());
-    }
-
-    pub fn set_workflow_command_enabled(&mut self, enabled: bool) {
-        self.update_slash_command_catalog(|composer| composer.workflow_command_enabled = enabled);
-    }
-
     pub fn set_voice_command_enabled(&mut self, enabled: bool) {
         self.update_slash_command_catalog(|composer| composer.voice_command_enabled = enabled);
     }
@@ -3757,13 +3740,6 @@ impl ChatComposer {
             ));
             return (InputResult::None, true);
         }
-        if self.queue_keys.is_pressed(key_event)
-            && (self.is_task_running || self.queue_submissions || !self.is_bang_shell_command())
-        {
-            return self.handle_submission(self.is_task_running || self.queue_submissions);
-        }
-
-        if self.submit_keys.is_pressed(key_event) {
         let queue = self.keymap.composer.queue.is_pressed(key_event)
             && (self.is_task_running || self.queue_submissions || !self.is_bang_shell_command());
         if queue || self.keymap.composer.submit.is_pressed(key_event) {
@@ -4308,42 +4284,24 @@ impl ChatComposer {
         let disconnected =
             self.popups.restricted_input_mode == Some(RestrictedInputMode::Disconnected);
         // Completing `/q` offline must not erase the rest of a draft like `/question`.
+        let workflow_prefix = !disconnected
+            && self.workflow_command_enabled
+            && self.slash_commands_enabled()
+            && !self.draft.is_bash_mode
+            && command_filter_text
+                .as_deref()
+                .and_then(|text| text.strip_prefix('/'))
+                .is_some_and(|name| {
+                    self.workflow_catalog
+                        .iter()
+                        .any(|entry| entry.name.starts_with(name))
+                });
         let is_editing_slash_command_name = caret_on_first_line
             && (!disconnected || command_filter_text.as_deref() == Some(text.trim_end()))
-        let mut is_editing_slash_command_name = caret_on_first_line
-            && self
-                .slash_input()
-                .is_editing_command_name(first_line, cursor);
-        let command_filter_text = caret_on_first_line
-            .then(|| slash_input::command_popup_filter_text(first_line, cursor))
-            .flatten();
-        if self.workflow_command_enabled
-            && self.slash_commands_enabled()
-            && !self.draft.is_bash_mode
-            && let Some(name) = command_filter_text
-                .as_deref()
-                .and_then(|text| text.strip_prefix('/'))
-            && self
-                .workflow_catalog
-                .iter()
-                .any(|entry| entry.name.starts_with(name))
-        {
-            is_editing_slash_command_name = true;
-        }
-
-        if self.workflow_command_enabled
-            && self.slash_commands_enabled()
-            && !self.draft.is_bash_mode
-            && let Some(name) = command_filter_text
-                .as_deref()
-                .and_then(|text| text.strip_prefix('/'))
-            && self
-                .workflow_catalog
-                .iter()
-                .any(|entry| entry.name.starts_with(name))
-        {
-            is_editing_slash_command_name = true;
-        }
+            && (workflow_prefix
+                || self
+                    .slash_input()
+                    .is_editing_command_name(first_line, cursor));
 
         // If the cursor is currently positioned within an `@token`, prefer the
         // file-search popup over the slash popup so users can insert a file path

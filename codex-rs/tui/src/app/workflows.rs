@@ -801,11 +801,11 @@ impl App {
                     .map(|agent| agent.agent_id.as_str())
                     .collect();
                 let standalone = self
-                    .agent_navigation
+                    .agents()
                     .visible_threads()
                     .into_iter()
                     .filter(|(id, entry)| {
-                        Some(*id) != self.primary_thread_id
+                        Some(*id) != self.root_thread_id()
                             && entry.is_running
                             && !entry.is_closed
                             && !workflow_agents.contains(id.to_string().as_str())
