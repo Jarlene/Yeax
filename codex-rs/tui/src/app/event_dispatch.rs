@@ -2165,6 +2165,9 @@ impl App {
                     self.chat_widget.restore_user_message_to_composer(text.into());
                 }
             }
+            AppEvent::WorkflowAgentTranscript { thread_id, run_id, agent_id } => {
+                self.open_workflow_agent(tui, app_server, thread_id, &run_id, agent_id);
+            }
             AppEvent::WorkflowCommand { thread_id, command } => {
                 self.handle_workflow_command(app_server, thread_id, command)
                     .await;

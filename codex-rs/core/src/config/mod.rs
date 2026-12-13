@@ -655,6 +655,9 @@ pub struct Config {
     /// Runtime-only capability ceiling inherited by a workflow child.
     #[doc(hidden)]
     pub workflow_capability_mode: Option<String>,
+    /// Role metadata applied only when preparing a workflow child.
+    #[doc(hidden)]
+    pub workflow_role_capability_mode: Option<String>,
 
     /// Warnings collected during config load that should be shown on startup.
     pub startup_warnings: Vec<String>,
@@ -4651,6 +4654,7 @@ impl Config {
             plugins: cfg.plugins,
             workflow,
             workflow_capability_mode: None,
+            workflow_role_capability_mode: None,
             prefer_mxc,
             model,
             daybreak_enabled: cfg.daybreak.unwrap_or(false),

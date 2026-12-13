@@ -154,9 +154,7 @@ async fn pause_keeps_the_run_and_resume_increments_the_epoch() {
 
     let resumed = manager.resume(&launched.run_id, Some(4)).expect("resume");
     assert_eq!(resumed.status, RunStatus::Active);
-    // Resume only re-opens the run; the budget is raised separately and only
-    // when the run is `budget_limited` (design 02 section 4.3 rule 5).
-    assert_eq!(resumed.budget.total, Some(2));
+    assert_eq!(resumed.budget.total, Some(4));
     assert_eq!(
         settle(&manager, &launched.run_id).await.status,
         RunStatus::UserPaused
@@ -377,4 +375,111 @@ async fn control_prefers_exact_name_then_unique_applicable_prefix() {
     assert_eq!(manager.pause_run("review").unwrap().run_id, first.run_id);
     assert_eq!(manager.pause_run("rev").unwrap().run_id, second.run_id);
     assert_eq!(manager.run_summary("review-2").unwrap().name, "review-2");
+}
+
+#[tokio::test]
+async fn edited_projections_never_replace_the_frozen_launch() {
+    let temp = TempDir::new().unwrap();
+    let first = manager(&temp, Arc::new(PendingRunner));
+    let launch = first.launch(request()).unwrap();
+    let id = &launch.run_id;
+    first.pause_run(id).unwrap();
+    let dir = first.run_dir(id).unwrap();
+    for file in ["script.rhai", "args.json", "effort"] {
+        std::fs::write(dir.join(file), "edited").unwrap();
+    }
+    assert_eq!(first.script_copy_for(id), Some(request().script));
+    let restored = manager(&temp, Arc::new(PendingRunner));
+    assert_eq!(restored.script_copy_for(id), Some(request().script));
+    assert_eq!(restored.args_copy_for(id), Some(request().args));
+    assert_eq!(restored.handle(id).unwrap().effort, request().effort);
+    restored.resume(id, None).unwrap();
+    restored.disconnect().await;
+    assert_eq!(restored.active_count(), 0);
+    assert_eq!(
+        restored.store.read_state(id).unwrap().unwrap().status,
+        RunStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn failed_checkpoint_does_not_claim_resumable_pause() {
+    let temp = TempDir::new().unwrap();
+    let manager = manager(&temp, Arc::new(PendingRunner));
+    let launch = manager.launch(request()).unwrap();
+    let id = &launch.run_id;
+    let state = manager.store.run_layout(id).unwrap().state_path();
+    std::fs::remove_file(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    assert_eq!(manager.pause_run(id).unwrap().status, "interrupted");
+    assert_eq!(
+        manager.store.load_manifest().unwrap().manifest.runs[0].status,
+        RunStatus::Interrupted
+    );
+    assert!(manager.resume_run(id, None).is_err());
+}
+
+#[tokio::test]
+async fn retiring_run_holds_capacity_until_execution_drains() {
+    let temp = TempDir::new().unwrap();
+    let manager = WorkflowManager::with_limits(
+        paths(&temp),
+        Arc::new(PendingRunner),
+        WorkflowLimits {
+            max_active_runs: 1,
+            ..WorkflowLimits::default()
+        },
+    );
+    let launched = manager.launch(request()).unwrap();
+    let handle = manager.handle(&launched.run_id).unwrap();
+    // PendingRunner releases this lock only after observing cancellation.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while handle.execution.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    manager.stop(&launched.run_id).unwrap();
+    assert!(matches!(
+        manager.launch(request()),
+        Err(WorkflowControlError::MaxActiveRunsExceeded { active: 1, max: 1 })
+    ));
+    drop(handle.execution.lock().await);
+    manager.launch(request()).unwrap();
+}
+
+#[tokio::test]
+async fn only_builtin_origins_keep_fork_context_across_restore() {
+    let temp = TempDir::new().unwrap();
+    let original = manager(&temp, Arc::new(PendingRunner));
+    let asset = &crate::workflow::assets::builtin_scripts()[0];
+    let builtin = original
+        .registry()
+        .unwrap()
+        .resolve_by_name(asset.name)
+        .unwrap();
+    let inline = registry::resolve_inline(builtin.script.clone()).unwrap();
+    let mut ids = Vec::new();
+    for (resolved, allowed) in [(builtin, true), (inline, false)] {
+        let launched = original
+            .launch_prepared(resolved, json!({}), None, None, true)
+            .unwrap();
+        assert_eq!(
+            original
+                .handle(&launched.run_id)
+                .unwrap()
+                .allow_fork_context,
+            allowed
+        );
+        original.pause_run(&launched.run_id).unwrap();
+        ids.push((launched.run_id, allowed));
+    }
+    original.disconnect().await;
+    let restored = manager(&temp, Arc::new(PendingRunner));
+    for (id, allowed) in ids {
+        restored.resume_run(&id, None).unwrap();
+        assert_eq!(restored.handle(&id).unwrap().allow_fork_context, allowed);
+    }
+    restored.disconnect().await;
 }

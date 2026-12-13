@@ -154,3 +154,33 @@ fn template_files_ship_with_documented_placeholders() {
         assert!(!asset.path.contains(".."));
     }
 }
+
+#[test]
+fn remote_workflow_updates_preserve_local_edits_and_prune_managed_files() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("bundled");
+    ensure_bundled_assets(&dir).unwrap();
+    let scripts = |version: &str| {
+        ["review","research"].map(|name| (format!("{name}.rhai"), format!("let meta = #{{ name: \"{name}\", description: \"{version}\" }}; complete(1);"))).into_iter().collect()
+    };
+    install_remote_scripts(&dir, scripts("one")).unwrap();
+    fs::write(dir.join("review.rhai"), "local").unwrap();
+    install_remote_scripts(&dir, scripts("two")).unwrap();
+    assert!(
+        fs::read_to_string(dir.join("research.rhai"))
+            .unwrap()
+            .contains("two")
+    );
+    assert!(!bundled_asset_is_managed(&dir, &dir.join("review.rhai")));
+    assert!(
+        install_remote_scripts(&dir, BTreeMap::from([("../bad.rhai".into(), "bad".into())]))
+            .is_err()
+    );
+    install_remote_scripts(&dir, BTreeMap::new()).unwrap();
+    assert!(dir.join("hello-bundled.rhai").exists());
+    assert!(!dir.join("research.rhai").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("review.rhai")).unwrap(),
+        "local"
+    );
+}

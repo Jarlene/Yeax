@@ -28,12 +28,30 @@ pub(super) struct Dashboard {
     tx: AppEventSender,
     cards: watch::Receiver<Vec<WorkflowCard>>,
     names: Vec<String>,
+    standalone: Vec<(ThreadId, String)>,
     selected: usize,
+    selected_run: Option<String>,
+    selected_name: Option<String>,
+    pinned_at: Option<String>,
+    last_click: Option<(String, Instant)>,
     detail: Option<String>,
     phase: Option<String>,
     agent: Option<String>,
     done: bool,
     area: Cell<Rect>,
+}
+
+fn can_resume(status: &str) -> bool {
+    matches!(
+        status,
+        "user_paused"
+            | "back_off_paused"
+            | "no_progress_paused"
+            | "infra_paused"
+            | "blocked"
+            | "failed"
+            | "cancelled"
+    )
 }
 
 fn phases(card: &WorkflowCard) -> Vec<&str> {
@@ -95,7 +113,18 @@ impl Dashboard {
             [one] => Some(one.run_id.clone()),
             _ => None,
         };
+        let selected_run = cards.borrow().first().map(|card| card.run_id.clone());
+        let selected_name = if selected_run.is_none() {
+            names.first().cloned()
+        } else {
+            None
+        };
         Self {
+            standalone: Vec::new(),
+            selected_run,
+            selected_name,
+            last_click: None,
+            pinned_at: None,
             thread_id,
             tx,
             cards,
@@ -108,6 +137,49 @@ impl Dashboard {
             area: Cell::default(),
         }
     }
+    pub(super) fn with_threads(mut self, threads: Vec<(ThreadId, String)>) -> Self {
+        if !threads.is_empty() {
+            self.detail = None;
+        }
+        self.standalone = threads;
+        self
+    }
+
+    fn option_key(&self, index: usize) -> Option<String> {
+        self.names.get(index).cloned().or_else(|| {
+            self.standalone
+                .get(index.checked_sub(self.names.len())?)
+                .map(|(id, _)| format!("thread:{id}"))
+        })
+    }
+
+    pub(super) fn focus(mut self, run_id: String) -> Self {
+        self.detail = Some(run_id);
+        self
+    }
+
+    fn selected_index(&self, cards: &[WorkflowCard]) -> usize {
+        cards
+            .iter()
+            .position(|card| Some(&card.run_id) == self.selected_run.as_ref())
+            .or_else(|| {
+                self.selected_name
+                    .as_ref()
+                    .and_then(|name| {
+                        (0..self.names.len() + self.standalone.len())
+                            .find(|&index| self.option_key(index).as_ref() == Some(name))
+                    })
+                    .map(|index| cards.len() + index)
+            })
+            .unwrap_or_default()
+    }
+
+    fn pinned_phase(&self, card: &WorkflowCard) -> Option<&str> {
+        (self.pinned_at == card.phase)
+            .then_some(self.phase.as_deref())
+            .flatten()
+    }
+
     fn lines(&self, height: usize) -> Vec<Line<'static>> {
         let cards = self.cards.borrow();
         let mut lines = Vec::new();
@@ -123,7 +195,7 @@ impl Dashboard {
                 ))
                 .bold(),
             );
-            if cards.is_empty() && self.names.is_empty() {
+            if cards.is_empty() && self.names.is_empty() && self.standalone.is_empty() {
                 lines.push(Line::from("No runs or saved workflows.").dim());
             }
             let rows = cards
@@ -137,8 +209,17 @@ impl Dashboard {
                         c.agents_used
                     )
                 })
-                .chain(self.names.iter().map(|name| format!("Launch {name}")));
-            lines.extend(selected_rows(rows, self.selected, height.saturating_sub(2)));
+                .chain(self.names.iter().map(|name| format!("Launch {name}")))
+                .chain(
+                    self.standalone
+                        .iter()
+                        .map(|(_, label)| format!("Agent · {label}")),
+                );
+            lines.extend(selected_rows(
+                rows,
+                self.selected_index(&cards),
+                height.saturating_sub(2),
+            ));
             lines.push(Line::from("↑↓ select · enter details / edit launch · esc close").dim());
             return lines;
         };
@@ -162,7 +243,7 @@ impl Dashboard {
             .bold(),
         );
         lines.push(Line::from(card.objective.clone()).dim());
-        let (titles, selected, agents) = roster(card, self.phase.as_deref());
+        let (titles, selected, agents) = roster(card, self.pinned_phase(card));
         let title = titles[selected];
         let state = card
             .phases
@@ -186,35 +267,28 @@ impl Dashboard {
         if let Some(message) = message {
             lines.push(Line::from(message.clone()));
         }
-        let rows = agents.iter().map(|a| {
-            format!(
-                "{} [{}] · {} · {} tokens · {:.1}s",
-                a.label,
-                a.state,
-                a.model.as_deref().unwrap_or("default"),
-                a.tokens_used,
-                a.duration_ms as f64 / 1000.0
-            )
-        });
+        let rows = agents
+            .iter()
+            .map(|agent| crate::history_cell::workflow_agent_row(agent));
         let capacity = height.saturating_sub(lines.len() + 2);
         lines.extend(selected_rows(
             rows,
             agent_index(self.agent.as_deref(), &agents),
             capacity,
         ));
-        let mut controls = vec!["← runs", "↑↓ phase", "tab runs", "pg↑↓ agent", "enter open"];
+        let mut controls = vec!["← runs", "↑↓ phase", "pg↑↓ agent", "enter view", "o switch"];
         if card.status == "active" {
             controls.push("p pause");
-        } else if !matches!(
-            card.status.as_str(),
-            "complete" | "interrupted" | "budget_limited"
-        ) {
+        } else if can_resume(&card.status) {
             controls.push("r resume");
         }
         if !card.is_terminal() && card.status != "budget_limited" {
             controls.push("x stop");
         }
-        controls.extend(["s save", "esc close"]);
+        if !self.names.contains(&card.name) {
+            controls.push("s save");
+        }
+        controls.push("esc close");
         lines.push(Line::from(controls.join(" · ")).dim());
         if card.status == "budget_limited" {
             lines.push(Line::from("r resume with a higher agent budget.").yellow());
@@ -279,7 +353,7 @@ impl BottomPaneView for Dashboard {
                     .iter()
                     .find(|c| Some(&c.run_id) == self.detail.as_ref())
                 {
-                    let (_, _, agents) = roster(card, self.phase.as_deref());
+                    let (_, _, agents) = roster(card, self.pinned_phase(card));
                     let top = 3 + usize::from(
                         card.pause_message.is_some()
                             || card.result_summary.is_some()
@@ -299,11 +373,31 @@ impl BottomPaneView for Dashboard {
                     if row == 0 || row >= height.saturating_sub(1) {
                         return true;
                     }
-                    let i = (self.selected + 1).saturating_sub(height.saturating_sub(2)) + row - 1;
-                    if i >= cards.len() + self.names.len() {
+                    let i = (self.selected_index(&cards) + 1)
+                        .saturating_sub(height.saturating_sub(2))
+                        + row
+                        - 1;
+                    if i >= cards.len() + self.names.len() + self.standalone.len() {
                         return true;
                     }
                     self.selected = i;
+                    self.selected_run = cards.get(i).map(|c| c.run_id.clone());
+                    self.selected_name = i
+                        .checked_sub(cards.len())
+                        .and_then(|idx| self.option_key(idx));
+                    let id = self
+                        .selected_run
+                        .clone()
+                        .or_else(|| self.selected_name.clone())
+                        .unwrap_or_default();
+                    let now = Instant::now();
+                    let double = self.last_click.take().is_some_and(|(prev, at)| {
+                        prev == id && now.duration_since(at).as_millis() <= 500
+                    });
+                    if !double {
+                        self.last_click = Some((id, now));
+                        return true;
+                    }
                 }
                 KeyCode::Enter
             }
@@ -325,6 +419,7 @@ impl BottomPaneView for Dashboard {
             return;
         }
         let cards = self.cards.borrow();
+        self.selected = self.selected_index(&cards);
         let up = matches!(key.code, KeyCode::Up | KeyCode::Char('k'));
         let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'g')) {
@@ -336,7 +431,11 @@ impl BottomPaneView for Dashboard {
             .find(|c| Some(&c.run_id) == self.detail.as_ref())
             .or_else(|| {
                 if matches!(key.code, KeyCode::Char('p' | 'r' | 's' | 'x')) {
-                    cards.get(self.selected)
+                    cards.get(self.selected).filter(|card| {
+                        self.selected_run
+                            .as_ref()
+                            .is_some_and(|id| id == &card.run_id)
+                    })
                 } else {
                     None
                 }
@@ -346,9 +445,15 @@ impl BottomPaneView for Dashboard {
                 self.selected = self.selected.saturating_sub(1);
             }
             if down {
-                self.selected =
-                    (self.selected + 1).min((cards.len() + self.names.len()).saturating_sub(1));
+                self.selected = (self.selected + 1).min(
+                    (cards.len() + self.names.len() + self.standalone.len()).saturating_sub(1),
+                );
             }
+            self.selected_run = cards.get(self.selected).map(|c| c.run_id.clone());
+            self.selected_name = self
+                .selected
+                .checked_sub(cards.len())
+                .and_then(|idx| self.option_key(idx));
             if matches!(key.code, KeyCode::Enter | KeyCode::Right) {
                 if let Some(card) = cards.get(self.selected) {
                     self.detail = Some(card.run_id.clone());
@@ -357,33 +462,26 @@ impl BottomPaneView for Dashboard {
                     self.tx
                         .send(AppEvent::WorkflowDraft(format!("/workflow {name} ")));
                     self.done = true;
+                } else if let Some((id, _)) = self
+                    .standalone
+                    .get(self.selected.saturating_sub(cards.len() + self.names.len()))
+                {
+                    self.tx.send(AppEvent::SelectAgentThread(*id));
+                    self.done = true;
                 }
             }
             return;
         };
-        let (titles, selected, agents) = roster(card, self.phase.as_deref());
+        let (titles, selected, agents) = roster(card, self.pinned_phase(card));
         let run_id = Some(card.run_id.clone());
         let command = match key.code {
-            KeyCode::Tab | KeyCode::BackTab if cards.len() > 1 => {
-                let current = cards
-                    .iter()
-                    .position(|c| c.run_id == card.run_id)
-                    .unwrap_or_default();
-                self.selected = if key.code == KeyCode::Tab {
-                    (current + 1) % cards.len()
-                } else {
-                    (current + cards.len() - 1) % cards.len()
-                };
-                self.detail = Some(cards[self.selected].run_id.clone());
-                self.phase = None;
-                self.agent = None;
-                return;
-            }
-            KeyCode::Left => {
+            KeyCode::Left | KeyCode::Tab if key.code == KeyCode::Left || cards.len() > 1 => {
                 self.selected = cards
                     .iter()
                     .position(|c| c.run_id == card.run_id)
                     .unwrap_or_default();
+                self.selected_run = Some(card.run_id.clone());
+                self.selected_name = None;
                 self.detail = None;
                 self.phase = None;
                 self.agent = None;
@@ -395,6 +493,7 @@ impl BottomPaneView for Dashboard {
                 } else {
                     (selected + 1).min(titles.len() - 1)
                 };
+                self.pinned_at = card.phase.clone();
                 self.phase = Some(titles[next].to_owned());
                 self.agent = None;
                 return;
@@ -416,12 +515,20 @@ impl BottomPaneView for Dashboard {
                 self.agent = Some(agents[next].agent_id.clone());
                 return;
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char('o') => {
                 if let Some(agent) = agents.get(agent_index(self.agent.as_deref(), &agents))
                     && let Ok(id) = ThreadId::from_string(&agent.agent_id)
                 {
-                    self.tx.send(AppEvent::SelectAgentThread(id));
-                    self.done = true;
+                    if key.code == KeyCode::Enter {
+                        self.tx.send(AppEvent::WorkflowAgentTranscript {
+                            thread_id: self.thread_id,
+                            run_id: card.run_id.clone(),
+                            agent_id: id,
+                        });
+                    } else {
+                        self.tx.send(AppEvent::SelectAgentThread(id));
+                        self.done = true;
+                    }
                 }
                 return;
             }
@@ -434,21 +541,14 @@ impl BottomPaneView for Dashboard {
                 self.done = true;
                 return;
             }
-            KeyCode::Char('r')
-                if !matches!(
-                    card.status.as_str(),
-                    "active" | "complete" | "interrupted" | "budget_limited"
-                ) =>
-            {
-                WorkflowCommand::Resume {
-                    run_id,
-                    agent_budget: None,
-                }
-            }
+            KeyCode::Char('r') if can_resume(&card.status) => WorkflowCommand::Resume {
+                run_id,
+                agent_budget: None,
+            },
             KeyCode::Char('x') if !card.is_terminal() && card.status != "budget_limited" => {
                 WorkflowCommand::Stop { run_id }
             }
-            KeyCode::Char('s') => {
+            KeyCode::Char('s') if !self.names.contains(&card.name) => {
                 self.tx.send(AppEvent::WorkflowDraft(format!(
                     "/workflow save {} {}",
                     card.name, card.run_id
@@ -494,6 +594,9 @@ mod tests {
         );
         for (phase, state) in [("plan", "completed"), ("review", "running")] {
             card.agents.push(WorkflowAgentInfo {
+                activity: Some("Reading".into()),
+                context_tokens: Some(30),
+                context_window: Some(100),
                 agent_id: child.to_string(),
                 label: format!("{phase}-child"),
                 phase: Some(phase.into()),
@@ -514,14 +617,16 @@ mod tests {
         };
         assert!(render(&dashboard).contains("review-child [running] · test-model · 17 tokens"));
         assert!(!render(&dashboard).contains("plan-child"));
+        assert!(render(&dashboard).contains("ctx 30/100 (30%) · Reading"));
         let mut newer = card.clone();
         newer.run_id = "run-2".into();
         newer.name = "second".into();
         updates.send_replace(vec![newer, card.clone()]);
         assert!(render(&dashboard).contains("research [active]"));
         dashboard.handle_key_event(KeyCode::Tab.into());
-        assert!(render(&dashboard).contains("second [active]"));
-        dashboard.handle_key_event(KeyCode::BackTab.into());
+        assert!(dashboard.detail.is_none());
+        assert!(render(&dashboard).contains("› research [active]"));
+        dashboard.handle_key_event(KeyCode::Enter.into());
         assert!(render(&dashboard).contains("research [active]"));
         assert!(dashboard.next_frame_delay().is_some());
         let area = Rect::new(0, 0, 60, 14);
@@ -542,8 +647,99 @@ mod tests {
         assert!(render(&dashboard).contains("r resume"));
         assert!(dashboard.next_frame_delay().is_none());
         dashboard.handle_key_event(KeyCode::Enter.into());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AppEvent::WorkflowAgentTranscript {thread_id, run_id, agent_id}
+                if thread_id == parent && run_id == "run-1" && agent_id == child
+        ));
+        assert!(!dashboard.is_complete());
+        assert!(render(&dashboard).contains("plan-child"));
+        dashboard.handle_key_event(KeyCode::Char('o').into());
         assert!(matches!(rx.try_recv().unwrap(),AppEvent::SelectAgentThread(id) if id==child));
         assert!(dashboard.is_complete());
+    }
+
+    #[test]
+    fn workflow_list_tracks_run_across_insertions_and_hides_saved_actions() {
+        let (tx, mut rx) = unbounded_channel();
+        let card = |id: &str| {
+            WorkflowCard::from_summary(
+                &WorkflowRunSummary {
+                    run_id: id.into(),
+                    name: id.into(),
+                    status: "active".into(),
+                    phase: None,
+                    started_at_ms: 0,
+                    updated_at_ms: 1,
+                    agent_count: 0,
+                    script_path: String::new(),
+                    run_dir: String::new(),
+                    degraded_fields: vec![],
+                },
+                Instant::now(),
+            )
+        };
+        let (updates, cards) = watch::channel(vec![card("a"), card("b")]);
+        let mut dashboard = Dashboard::new(
+            ThreadId::new(),
+            AppEventSender::new(tx),
+            cards,
+            vec!["b".into()],
+        );
+        dashboard.handle_key_event(KeyCode::Down.into());
+        updates.send_replace(vec![card("new"), card("a"), card("b")]);
+        dashboard.handle_key_event(KeyCode::Char('p').into());
+        assert!(
+            matches!(rx.try_recv().unwrap(), AppEvent::WorkflowCommand {command: WorkflowCommand::Pause{run_id:Some(id)},..} if id=="b")
+        );
+        dashboard.handle_key_event(KeyCode::Enter.into());
+        assert_eq!(dashboard.detail.as_deref(), Some("b"));
+        dashboard.handle_key_event(KeyCode::Char('s').into());
+        assert!(rx.try_recv().is_err());
+        assert!(
+            !dashboard
+                .lines(14)
+                .iter()
+                .any(|line| line.to_string().contains("s save"))
+        );
+        dashboard.handle_key_event(KeyCode::Left.into());
+        let area = Rect::new(0, 0, 80, 14);
+        dashboard.render(area, &mut Buffer::empty(area));
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            row: 1,
+            column: 2,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(dashboard.handle_mouse_event(click));
+        assert!(dashboard.detail.is_none());
+        assert!(dashboard.handle_mouse_event(click));
+        assert_eq!(dashboard.detail.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn workflow_resume_only_accepts_known_replayable_statuses() {
+        for status in [
+            "user_paused",
+            "back_off_paused",
+            "no_progress_paused",
+            "infra_paused",
+            "blocked",
+            "failed",
+            "cancelled",
+        ] {
+            assert!(can_resume(status));
+        }
+        // Budget-limited runs require the separate editable budget command.
+        for status in [
+            "active",
+            "complete",
+            "interrupted",
+            "budget_limited",
+            "unknown",
+        ] {
+            assert!(!can_resume(status));
+        }
     }
 
     #[test]

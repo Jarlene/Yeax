@@ -418,10 +418,20 @@ struct NamedArgs {
     effort: Option<String>,
 }
 
+#[cfg(test)]
 fn named_args(
     input: Option<Value>,
     budget: Option<u32>,
     effort: Option<String>,
+) -> Result<NamedArgs, WorkflowControlError> {
+    parse_named_args(input, budget, effort, &[])
+}
+
+fn parse_named_args(
+    input: Option<Value>,
+    budget: Option<u32>,
+    effort: Option<String>,
+    presets: &[codex_protocol::openai_models::ReasoningEffortPreset],
 ) -> Result<NamedArgs, WorkflowControlError> {
     use WorkflowControlError::LaunchFailed;
     let args = match input {
@@ -469,6 +479,12 @@ fn named_args(
     let effort = effort
         .map(|value| {
             use codex_protocol::openai_models::ReasoningEffort;
+            if let Some(preset) = presets
+                .iter()
+                .find(|p| p.effort.as_str().eq_ignore_ascii_case(value.trim()))
+            {
+                return Ok(preset.effort.as_str().to_owned());
+            }
             match value.trim().to_ascii_lowercase().parse::<ReasoningEffort>() {
                 Ok(ReasoningEffort::Custom(_)) | Err(_) => {
                     Err(LaunchFailed(format!("unknown reasoning effort '{value}'")))
@@ -492,7 +508,19 @@ impl WorkflowManager {
         effort: Option<String>,
         args: Option<Value>,
     ) -> Result<WorkflowRunSummary, WorkflowControlError> {
-        let options = named_args(args, agent_budget, effort)?;
+        self.start_named_with_efforts(name, agent_budget, effort, args, &[])
+            .await
+    }
+
+    pub async fn start_named_with_efforts(
+        &self,
+        name: String,
+        agent_budget: Option<u32>,
+        effort: Option<String>,
+        args: Option<Value>,
+        presets: &[codex_protocol::openai_models::ReasoningEffortPreset],
+    ) -> Result<WorkflowRunSummary, WorkflowControlError> {
+        let options = parse_named_args(args, agent_budget, effort, presets)?;
         let workflow = self
             .registry()?
             .resolve_by_name(name.trim())
@@ -512,24 +540,24 @@ pub(crate) struct GrokImportReport {
     pub rejected: Vec<(String, String)>,
 }
 
-/// P2 explicit migration of `~/.grok/workflows/*.rhai`. Never runs implicitly:
-/// the caller must invoke this function, and nothing outside `grok_dir` is read.
+/// P2 explicit migration of `~/.codex/workflows/*.rhai`. Never runs implicitly:
+/// the caller must invoke this function, and nothing outside `codex_dir` is read.
 #[allow(dead_code)]
 pub(crate) fn import_grok(
-    grok_dir: &Path,
+    codex_dir: &Path,
     paths: &WorkflowPaths,
 ) -> Result<GrokImportReport, RequestError> {
     let mut report = GrokImportReport::default();
-    let Ok(metadata) = std::fs::symlink_metadata(grok_dir) else {
+    let Ok(metadata) = std::fs::symlink_metadata(codex_dir) else {
         return Ok(report);
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(RequestError::invalid_input(format!(
-            "grok import source must be a real directory: {}",
-            grok_dir.display()
+            "codex import source must be a real directory: {}",
+            codex_dir.display()
         )));
     }
-    let Ok(read_dir) = std::fs::read_dir(grok_dir) else {
+    let Ok(read_dir) = std::fs::read_dir(codex_dir) else {
         return Ok(report);
     };
     let mut paths_to_import: Vec<PathBuf> = read_dir

@@ -1328,15 +1328,16 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
 }
 
 #[tokio::test]
-async fn workflow_revisions_replace_only_the_matching_history_tail() -> Result<()> {
+async fn workflow_revisions_replace_only_the_matching_history_card() -> Result<()> {
     let mut app = make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     let initial = app.transcript_cells.len();
     for (run_id, status) in [
         ("alpha", "active"),
-        ("alpha", "complete"),
+        ("alpha", "paused"),
         ("beta", "active"),
+        ("alpha", "complete"),
     ] {
         let mut cell = crate::history_cell::WorkflowHistoryCell::from_strings(vec![status.into()]);
         cell.run_id = Some(run_id.into());

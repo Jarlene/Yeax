@@ -677,6 +677,13 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    pub(crate) fn set_workflow_catalog(
+        &mut self,
+        catalog: &[codex_app_server_protocol::WorkflowCatalogEntry],
+    ) {
+        self.composer.set_workflow_catalog(catalog);
+    }
+
     pub fn set_workflow_command_enabled(&mut self, enabled: bool) {
         self.composer.set_workflow_command_enabled(enabled);
         self.request_redraw();

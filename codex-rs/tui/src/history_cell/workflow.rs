@@ -156,7 +156,11 @@ impl WorkflowCardStore {
     }
 
     pub(crate) fn subscribe(&mut self) -> watch::Receiver<Vec<WorkflowCard>> {
-        let (sender, receiver) = watch::channel(self.cards.values().cloned().collect());
+        // The dashboard and its child pager must keep receiving the same updates.
+        if let Some(sender) = &self.dashboard {
+            return sender.subscribe();
+        }
+        let (sender, receiver) = watch::channel(self.cards.values().rev().cloned().collect());
         self.dashboard = Some(sender);
         receiver
     }
@@ -166,7 +170,7 @@ impl WorkflowCardStore {
             if sender.is_closed() {
                 self.dashboard = None;
             } else {
-                sender.send_replace(self.cards.values().cloned().collect());
+                sender.send_replace(self.cards.values().rev().cloned().collect());
             }
         }
     }
@@ -205,6 +209,7 @@ impl WorkflowCardStore {
                 WorkflowCard::from_summary(summary, now),
             );
         }
+        self.publish();
     }
 
     /// Cleared tombstones come from persisted run metadata, not from
@@ -219,7 +224,11 @@ impl WorkflowCardStore {
     pub(crate) fn clear(&mut self, run_id: &str) -> bool {
         self.cleared.insert(run_id.to_string());
         self.revisions.remove(run_id);
-        self.cards.remove(run_id).is_some()
+        let removed = self.cards.remove(run_id).is_some();
+        if removed {
+            self.publish();
+        }
+        removed
     }
 
     #[cfg_attr(
@@ -259,6 +268,29 @@ impl WorkflowCardStore {
     }
 }
 
+pub(crate) fn workflow_agent_row(a: &WorkflowAgentInfo) -> String {
+    let context = match (a.context_tokens, a.context_window) {
+        (Some(used), Some(window)) if window > 0 => format!(
+            " · ctx {used}/{window} ({}%)",
+            used.saturating_mul(100) / window
+        ),
+        (Some(used), _) => format!(" · ctx {used}"),
+        _ => String::new(),
+    };
+    let activity = a
+        .activity
+        .as_deref()
+        .map_or_else(String::new, |text| format!(" · {text}"));
+    format!(
+        "{} [{}] · {} · {} tokens · {:.1}s{context}{activity}",
+        a.label,
+        a.state,
+        a.model.as_deref().unwrap_or("default"),
+        a.tokens_used,
+        a.duration_ms as f64 / 1000.0
+    )
+}
+
 /// Compact rendering for transcript updates and the bare `/workflow` overview.
 pub(crate) fn card_text(card: &WorkflowCard, now: Instant) -> Vec<String> {
     let phase = card.phase.as_deref().unwrap_or("-");
@@ -280,14 +312,7 @@ pub(crate) fn card_text(card: &WorkflowCard, now: Instant) -> Vec<String> {
         lines.push(format!("  agent: {agent}"));
     }
     for agent in card.agents.iter().rev().take(3).rev() {
-        lines.push(format!(
-            "    {} [{}] · {} · {} tokens · {:.1}s",
-            agent.label,
-            agent.state,
-            agent.model.as_deref().unwrap_or("default"),
-            agent.tokens_used,
-            agent.duration_ms as f64 / 1000.0
-        ));
+        lines.push(format!("    {}", workflow_agent_row(agent)));
     }
     if let Some(event) = &card.last_event {
         let detail = card

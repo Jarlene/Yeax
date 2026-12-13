@@ -119,7 +119,10 @@ pub(crate) trait WorkflowRunRunner: Send + Sync {
 struct RunHandle {
     run_id: String,
     display_name: String,
+    allow_fork_context: bool,
     script_path: PathBuf,
+    script: String,
+    effort: Option<String>,
     args: Value,
     cancel: Mutex<CancellationToken>,
     execution: tokio::sync::Mutex<()>,
@@ -147,6 +150,7 @@ pub struct WorkflowManager {
     store: Store,
     runner: Arc<dyn WorkflowRunRunner>,
     limits: WorkflowLimits,
+    reported: Mutex<HashMap<String, u64>>,
     runs: Mutex<HashMap<String, Arc<RunHandle>>>,
     events: broadcast::Sender<WorkflowSnapshot>,
     next_seq: AtomicU64,
@@ -171,6 +175,7 @@ impl WorkflowManager {
             store,
             runner,
             limits,
+            reported: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             events,
             next_seq: AtomicU64::new(0),
@@ -227,17 +232,20 @@ impl WorkflowManager {
             WorkflowOrigin::File(path) => Some(path.clone()),
             WorkflowOrigin::Builtin | WorkflowOrigin::Inline => None,
         };
-        self.launch(LaunchRequest {
-            enabled,
-            name,
-            objective,
-            script: workflow.script,
-            script_path,
-            args,
-            effort,
-            agent_budget,
-            phases,
-        })
+        self.launch_resolved(
+            LaunchRequest {
+                enabled,
+                name,
+                objective,
+                script: workflow.script,
+                script_path,
+                args,
+                effort,
+                agent_budget,
+                phases,
+            },
+            matches!(workflow.origin, WorkflowOrigin::Builtin),
+        )
     }
 
     /// Pause or stop a run resolved by `RequestService`.
@@ -256,35 +264,71 @@ impl WorkflowManager {
         self.events.subscribe()
     }
 
-    pub(crate) fn disconnect(&self) {
+    pub(crate) async fn disconnect(&self) {
         let handles: Vec<_> = lock(&self.runs).values().cloned().collect();
+        for handle in &handles {
+            lock(&handle.cancel).cancel();
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(7);
         for handle in handles {
-            if handle.status() == RunStatus::Active {
-                lock(&handle.cancel).cancel();
+            let drained = tokio::time::timeout_at(deadline, handle.execution.lock()).await;
+            let _control = lock(&handle.cancel);
+            // A cancellation before the executor starts cannot produce an outcome.
+            if handle.status() == RunStatus::Active
+                || (drained.is_err() && handle.status().is_paused())
+            {
+                let mut tracker = lock(&handle.tracker);
+                if drained.is_err() {
+                    let _ = tracker.mark_interrupted();
+                } else {
+                    let _ = tracker.stop();
+                }
+                drop(tracker);
+                self.persist_state(&handle, now_ms());
             }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
-        // "Active" is the literal `active` status from design 03 section 4.5;
-        // paused and budget-limited runs keep their records but no longer
-        // consume one of the four launch slots.
         lock(&self.runs)
             .values()
             .filter(|handle| handle.status() == RunStatus::Active)
             .count()
     }
 
-    /// Design 03 section 5.2: reject before creating any run record.
+    fn occupied_slots(&self, resuming: Option<&str>) -> usize {
+        // A paused or stopped run can still be draining child agents. A resume
+        // shares its own slot because execute serializes epochs for each run.
+        lock(&self.runs)
+            .values()
+            .filter(|handle| Some(handle.run_id.as_str()) != resuming)
+            .filter(|handle| {
+                handle.status() == RunStatus::Active || handle.execution.try_lock().is_err()
+            })
+            .count()
+    }
+
+    #[cfg(test)]
     pub(crate) fn launch(
         &self,
         request: LaunchRequest,
     ) -> Result<LaunchOutcome, WorkflowControlError> {
+        self.launch_resolved(request, false)
+    }
+
+    /// Design 03 section 5.2: reject before creating any run record.
+    fn launch_resolved(
+        &self,
+        request: LaunchRequest,
+        builtin: bool,
+    ) -> Result<LaunchOutcome, WorkflowControlError> {
         if !request.enabled {
             return Err(WorkflowControlError::Disabled);
         }
+        let builtin = builtin && builtin_script(&request.script);
         let _admission = lock(&self.admission);
-        let active = self.active_count();
+        let active = self.occupied_slots(None);
         if active >= self.limits.max_active_runs {
             return Err(WorkflowControlError::MaxActiveRunsExceeded {
                 active,
@@ -300,13 +344,14 @@ impl WorkflowManager {
         let now = now_ms();
         let layout = self
             .store
-            .create_run(
+            .create_run_with_origin(
                 &run_id,
                 &request.name,
                 &request.objective,
                 &request.script,
                 &args_json,
                 request.effort.as_deref(),
+                builtin,
                 now,
             )
             .map_err(|error| WorkflowControlError::LaunchFailed(error.to_string()))?;
@@ -335,7 +380,10 @@ impl WorkflowManager {
         let handle = Arc::new(RunHandle {
             run_id: run_id.clone(),
             display_name: display_name.clone(),
+            allow_fork_context: builtin,
             script_path: layout.script_path(),
+            script: request.script.clone(),
+            effort: request.effort.clone(),
             args: request.args.clone(),
             cancel: Mutex::new(cancel.clone()),
             execution: tokio::sync::Mutex::new(()),
@@ -343,13 +391,16 @@ impl WorkflowManager {
             names: Mutex::new(TaskNames::default()),
             execution_epoch: AtomicU64::new(1),
         });
+        let initial = handle.snapshot();
+        persist_snapshot(&self.store, &initial, now)
+            .map_err(|error| WorkflowControlError::LaunchFailed(error.to_string()))?;
         lock(&self.runs).insert(run_id.clone(), Arc::clone(&handle));
-        self.persist_state(&handle, now);
+        let _ = self.events.send(initial);
 
         let context = RunContext {
             run_id: run_id.clone(),
             name: request.name.clone(),
-            allow_fork_context: builtin_script(&request.script),
+            allow_fork_context: handle.allow_fork_context,
             script: request.script,
             args: request.args,
             effort: request.effort,
@@ -399,11 +450,22 @@ impl WorkflowManager {
                 tokio::select! {
                     outcome = &mut work => break outcome,
                     _ = interval.tick() => {
-                        let snapshot = handle.snapshot();
-                        if snapshot.status == RunStatus::Active && revision != Some(snapshot.revision) {
-                            revision = Some(snapshot.revision);
-                            let _ = events.send(snapshot);
-                        }
+                        let snapshot = {
+                            // Serialize checkpoints with budget reservations and lifecycle transitions.
+                            let tracker = lock(&handle.tracker);
+                            if tracker.status() != RunStatus::Active || revision == Some(tracker.revision())
+                                || epoch != handle.execution_epoch.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            let snapshot = tracker.snapshot();
+                            let state = RunState::from_snapshot(&snapshot,now_ms());
+                            if let Err(error) = store.write_state(&handle.run_id,&state) {
+                                tracing::warn!(%error,run_id=%handle.run_id,"could not save workflow progress");
+                            }
+                            snapshot
+                        };
+                        revision = Some(snapshot.revision);
+                        let _ = events.send(snapshot);
                     }
                 }
             };
@@ -455,7 +517,7 @@ impl WorkflowManager {
                 "invalid workflow budget".into(),
             ));
         }
-        let active = self.active_count();
+        let active = self.occupied_slots(Some(&handle.run_id));
         if handle.status().can_resume() && active >= self.limits.max_active_runs {
             return Err(WorkflowControlError::MaxActiveRunsExceeded {
                 active,
@@ -467,13 +529,11 @@ impl WorkflowManager {
             .store
             .run_layout(&handle.run_id)
             .map_err(|e| WorkflowControlError::LaunchFailed(e.to_string()))?;
-        let script = registry::read_trusted_source(&handle.script_path)
-            .map_err(|e| WorkflowControlError::LaunchFailed(e.to_string()))?;
-        let effort = registry::read_trusted_source(&layout.effort_path())
-            .ok()
-            .filter(|v| !v.is_empty());
+        let script = handle.script.clone();
+        let effort = handle.effort.clone();
         {
             let mut tracker = lock(&handle.tracker);
+            let before = tracker.clone();
             tracker
                 .resume(agent_budget)
                 .map_err(|_| WorkflowControlError::NotApplicable {
@@ -481,15 +541,23 @@ impl WorkflowManager {
                     status: tracker.status(),
                     allowed: vec!["resume", "stop"],
                 })?;
+            if let Err(error) = persist_snapshot(&self.store, &tracker.snapshot(), now_ms()) {
+                *tracker = before;
+                let _ = self
+                    .store
+                    .write_state(run_id, &RunState::from_snapshot(&previous, now_ms()));
+                return Err(WorkflowControlError::LaunchFailed(error.to_string()));
+            }
         }
         *cancel = CancellationToken::new();
         let execution_epoch = handle.execution_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.events.send(handle.snapshot());
         self.execute(
             Arc::clone(&handle),
             RunContext {
                 run_id: handle.run_id.clone(),
                 name: previous.name,
-                allow_fork_context: builtin_script(&script),
+                allow_fork_context: handle.allow_fork_context,
                 script,
                 args: handle.args.clone(),
                 effort,
@@ -506,7 +574,6 @@ impl WorkflowManager {
                 previous_failure: previous.result_summary,
             },
         );
-        self.persist_state(&handle, now_ms());
         Ok(handle.snapshot())
     }
 
@@ -559,6 +626,16 @@ impl WorkflowManager {
             .ok_or_else(|| WorkflowControlError::RunNotFound(run_id.to_string()))
     }
 
+    pub(crate) fn status_reminder(&self) -> Option<String> {
+        let handles: Vec<_> = lock(&self.runs).values().cloned().collect();
+        let live = handles
+            .iter()
+            .filter(|handle| !handle.status().is_terminal())
+            .map(|handle| handle.snapshot())
+            .collect();
+        super::reminders::status_report(live, &mut lock(&self.reported))
+    }
+
     pub(crate) fn list(&self) -> Vec<WorkflowSnapshot> {
         let handles: Vec<Arc<RunHandle>> = lock(&self.runs).values().cloned().collect();
         let mut snapshots: Vec<WorkflowSnapshot> =
@@ -568,13 +645,12 @@ impl WorkflowManager {
     }
 
     /// App-server read view. Completed runs are included only on request.
-    pub fn workflow_names(&self) -> Result<Vec<String>, WorkflowControlError> {
+    pub fn workflow_catalog(&self) -> Result<Vec<super::WorkflowListing>, WorkflowControlError> {
         Ok(self
             .registry()?
             .list()
             .into_iter()
             .filter(|item| item.shadowed_by.is_none())
-            .map(|item| item.name)
             .collect())
     }
 
@@ -635,13 +711,8 @@ impl WorkflowManager {
         name: &str,
     ) -> Result<PathBuf, WorkflowControlError> {
         let handle = self.handle(run_id)?;
-        let script = registry::read_trusted_source(&handle.script_path).map_err(|error| {
-            WorkflowControlError::SaveFailed {
-                path: handle.script_path.clone(),
-                detail: error.to_string(),
-            }
-        })?;
-        let meta = codex_workflow::extract_meta(&script)
+        let script = &handle.script;
+        let meta = codex_workflow::extract_meta(script)
             .map_err(|error| WorkflowControlError::LaunchFailed(error.to_string()))?;
         if meta.name != handle.display_name || (name != run_id && name != meta.name) {
             return Err(WorkflowControlError::InvalidName(format!(
@@ -658,8 +729,8 @@ impl WorkflowManager {
                 meta.name
             )));
         }
-        registry::save_project_workflow(&self.paths, &meta.name, &script).map_err(|error| {
-            match error {
+        registry::save_project_workflow(&self.paths, &meta.name, script).map_err(
+            |error| match error {
                 registry::RegistryError::SaveExists { path } => {
                     WorkflowControlError::SaveExists(path)
                 }
@@ -674,8 +745,8 @@ impl WorkflowManager {
                         .to_path_buf(),
                     detail: other.to_string(),
                 },
-            }
-        })
+            },
+        )
     }
 
     fn summary_for(&self, handle: &RunHandle) -> WorkflowRunSummary {
@@ -766,26 +837,7 @@ impl WorkflowManager {
     }
 
     fn persist_state(&self, handle: &RunHandle, now_ms: u64) {
-        let snapshot = handle.snapshot();
-        let state = RunState {
-            status: snapshot.status,
-            revision: snapshot.revision,
-            current_phase: snapshot.current_phase.clone(),
-            phases: snapshot.phases.clone(),
-            agents_used: snapshot
-                .budget
-                .spent
-                .saturating_add(snapshot.budget.reserved),
-            agent_budget: snapshot.budget.total,
-            result_summary: snapshot.result_summary.clone(),
-            agents: snapshot.agents.clone(),
-            updated_at_ms: now_ms,
-        };
-        let _ = self.store.write_state(&handle.run_id, &state);
-        let _ = self
-            .store
-            .update_manifest_status(&handle.run_id, snapshot.status, now_ms);
-        let _ = self.events.send(snapshot);
+        publish_checkpoint(&self.store, handle, &self.events, now_ms);
     }
 
     fn next_run_id(&self) -> String {
@@ -802,6 +854,15 @@ fn builtin_script(script: &str) -> bool {
     super::assets::builtin_scripts()
         .iter()
         .any(|asset| asset.content == script)
+}
+
+fn persist_snapshot(
+    store: &Store,
+    snapshot: &WorkflowSnapshot,
+    now: u64,
+) -> Result<(), super::store::StoreError> {
+    store.write_state(&snapshot.run_id, &RunState::from_snapshot(snapshot, now))?;
+    store.update_manifest_status(&snapshot.run_id, snapshot.status, now)
 }
 
 fn finish_run(
@@ -845,24 +906,31 @@ fn finish_run(
             }
         }
     }
-    // Terminal state is persisted before broadcast (design 02 section 4.5).
-    let snapshot = handle.snapshot();
-    let state = RunState {
-        status: snapshot.status,
-        revision: snapshot.revision,
-        current_phase: snapshot.current_phase.clone(),
-        phases: snapshot.phases.clone(),
-        agents_used: snapshot
-            .budget
-            .spent
-            .saturating_add(snapshot.budget.reserved),
-        agent_budget: snapshot.budget.total,
-        result_summary: snapshot.result_summary.clone(),
-        agents: snapshot.agents.clone(),
-        updated_at_ms: now,
-    };
-    let _ = store.write_state(&handle.run_id, &state);
-    let _ = store.update_manifest_status(&handle.run_id, snapshot.status, now);
+    publish_checkpoint(&store, &handle, &events, now);
+}
+
+fn publish_checkpoint(
+    store: &Store,
+    handle: &RunHandle,
+    events: &broadcast::Sender<WorkflowSnapshot>,
+    now: u64,
+) {
+    let mut tracker = lock(&handle.tracker);
+    let mut snapshot = tracker.snapshot();
+    if let Err(error) = persist_snapshot(store, &snapshot, now) {
+        tracing::error!(%error,run_id=%handle.run_id,"workflow checkpoint failed");
+        tracker.checkpoint_failed();
+        snapshot = tracker.snapshot();
+        // Keep the manifest interruption marker even when state.json itself cannot be replaced.
+        if let Err(error) =
+            store.write_state(&handle.run_id, &RunState::from_snapshot(&snapshot, now))
+        {
+            tracing::warn!(%error,run_id=%handle.run_id,"could not save interrupted workflow state");
+        }
+        if let Err(error) = store.update_manifest_status(&handle.run_id, snapshot.status, now) {
+            tracing::warn!(%error,run_id=%handle.run_id,"could not save interruption marker");
+        }
+    }
     let _ = events.send(snapshot);
 }
 
@@ -916,14 +984,11 @@ impl RunScriptLookup for WorkflowManager {
     }
 
     fn script_copy_for(&self, run_id: &str) -> Option<String> {
-        let dir = self.paths.run_dir(run_id).ok()?;
-        registry::read_trusted_source(&dir.join("script.rhai")).ok()
+        Some(self.handle(run_id).ok()?.script.clone())
     }
 
     fn args_copy_for(&self, run_id: &str) -> Option<Value> {
-        let dir = self.paths.run_dir(run_id).ok()?;
-        let text = registry::read_trusted_source(&dir.join("args.json")).ok()?;
-        serde_json::from_str(&text).ok()
+        Some(self.handle(run_id).ok()?.args.clone())
     }
 
     fn active_run_ids(&self) -> Vec<String> {

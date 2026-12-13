@@ -11,6 +11,8 @@ use std::sync::PoisonError;
 
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 
 use super::persist;
 use super::persist::PersistError;
@@ -38,6 +40,8 @@ pub(crate) struct ManifestEntry {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub script_path: Option<String>,
+    #[serde(default)]
+    pub launch_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,10 +83,48 @@ pub(crate) struct RunState {
     pub result_summary: Option<String>,
     #[serde(default)]
     pub agents: Vec<AgentRow>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub history: Vec<super::tracker::HistoryRow>,
+    #[serde(default)]
+    pub pause_message: Option<String>,
+    #[serde(default)]
+    pub last_event_detail: Option<String>,
+    #[serde(default)]
+    pub usage_incomplete: bool,
+    #[serde(default)]
+    pub degraded_fields: Vec<String>,
     pub updated_at_ms: u64,
 }
 
 impl RunState {
+    pub(crate) fn from_snapshot(
+        snapshot: &super::tracker::WorkflowSnapshot,
+        updated_at_ms: u64,
+    ) -> Self {
+        Self {
+            status: snapshot.status,
+            revision: snapshot.revision,
+            current_phase: snapshot.current_phase.clone(),
+            phases: snapshot.phases.clone(),
+            agents_used: snapshot
+                .budget
+                .spent
+                .saturating_add(snapshot.budget.reserved),
+            agent_budget: snapshot.budget.total,
+            result_summary: snapshot.result_summary.clone(),
+            agents: snapshot.agents.clone(),
+            elapsed_ms: Some(snapshot.elapsed_ms),
+            history: snapshot.history.clone(),
+            pause_message: snapshot.pause_message.clone(),
+            last_event_detail: snapshot.last_event_detail.clone(),
+            usage_incomplete: snapshot.budget.usage_incomplete,
+            degraded_fields: snapshot.degraded_fields.clone(),
+            updated_at_ms,
+        }
+    }
+
     pub(crate) fn new(status: RunStatus, agent_budget: Option<u64>, updated_at_ms: u64) -> Self {
         Self {
             status,
@@ -93,6 +135,12 @@ impl RunState {
             agent_budget,
             result_summary: None,
             agents: Vec::new(),
+            elapsed_ms: None,
+            history: Vec::new(),
+            pause_message: None,
+            last_event_detail: None,
+            usage_incomplete: false,
+            degraded_fields: Vec::new(),
             updated_at_ms,
         }
     }
@@ -125,6 +173,18 @@ impl From<PersistError> for StoreError {
     }
 }
 
+// A separate versioned input record protects replay from edits to the three
+// human-readable projections. JSON can escape a byte as six ASCII characters.
+const MAX_LAUNCH_BYTES: usize = 6 * (MAX_SCRIPT_BYTES + MAX_ARGS_BYTES + MAX_EFFORT_BYTES) + 128;
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FrozenLaunch {
+    #[serde(default)]
+    pub builtin: bool,
+    pub script: String,
+    pub args: serde_json::Value,
+    pub effort: Option<String>,
+}
+
 /// Paths for one run directory.
 #[derive(Debug, Clone)]
 pub(crate) struct RunLayout {
@@ -140,6 +200,20 @@ impl RunLayout {
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn frozen_launch(&self, digest: &str) -> Result<FrozenLaunch, StoreError> {
+        let path = self.root.join("launch.json");
+        let invalid = |reason: String| StoreError::InvalidState {
+            path: path.clone(),
+            reason,
+        };
+        let bytes = read_record(&path, MAX_LAUNCH_BYTES as u64)?
+            .ok_or_else(|| invalid("missing frozen launch".into()))?;
+        if format!("{:x}", Sha256::digest(&bytes)) != digest {
+            return Err(invalid("frozen launch checksum mismatch".into()));
+        }
+        serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))
     }
 
     pub(crate) fn script_path(&self) -> PathBuf {
@@ -242,9 +316,7 @@ impl Store {
         Ok(())
     }
 
-    /// Freeze script, args, and effort with create-only semantics.
-    // The run layout needs every frozen field; grouping them into a struct
-    // would duplicate the caller-side launch records.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_run(
         &self,
@@ -254,6 +326,33 @@ impl Store {
         script: &str,
         args_json: &str,
         effort: Option<&str>,
+        created_at_ms: u64,
+    ) -> Result<RunLayout, StoreError> {
+        self.create_run_with_origin(
+            run_id,
+            display_base,
+            objective,
+            script,
+            args_json,
+            effort,
+            false,
+            created_at_ms,
+        )
+    }
+
+    /// Freeze script, args, and effort with create-only semantics.
+    // The run layout needs every frozen field; grouping them into a struct
+    // would duplicate the caller-side launch records.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_run_with_origin(
+        &self,
+        run_id: &str,
+        display_base: &str,
+        objective: &str,
+        script: &str,
+        args_json: &str,
+        effort: Option<&str>,
+        builtin: bool,
         created_at_ms: u64,
     ) -> Result<RunLayout, StoreError> {
         let layout = self.run_layout(run_id)?;
@@ -270,6 +369,20 @@ impl Store {
             effort.unwrap_or_default().as_bytes(),
             MAX_EFFORT_BYTES,
         )?;
+        let launch_path = layout.root().join("launch.json");
+        let invalid = |error: serde_json::Error| StoreError::InvalidState {
+            path: launch_path.clone(),
+            reason: error.to_string(),
+        };
+        let launch = FrozenLaunch {
+            builtin,
+            script: script.to_owned(),
+            args: serde_json::from_str(args_json).map_err(&invalid)?,
+            effort: effort.map(str::to_owned),
+        };
+        let bytes = serde_json::to_vec(&launch).map_err(invalid)?;
+        persist::create_new(&launch_path, &bytes, MAX_LAUNCH_BYTES)?;
+        let launch_digest = Some(format!("{:x}", Sha256::digest(&bytes)));
         std::fs::create_dir_all(layout.scratch_dir()).map_err(|source| {
             StoreError::Persist(PersistError::Io {
                 path: layout.scratch_dir(),
@@ -291,6 +404,7 @@ impl Store {
             foreground: true,
             created_at_ms,
             updated_at_ms: created_at_ms,
+            launch_digest,
             script_path: Some(layout.script_path().display().to_string()),
         });
         self.save_manifest(&manifest)?;
@@ -333,14 +447,16 @@ impl Store {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut manifest = self.load_manifest()?.manifest;
-        if let Some(entry) = manifest
+        let entry = manifest
             .runs
             .iter_mut()
             .find(|entry| entry.run_id == run_id)
-        {
-            entry.status = status;
-            entry.updated_at_ms = updated_at_ms;
-        }
+            .ok_or_else(|| StoreError::InvalidState {
+                path: self.manifest_path(),
+                reason: format!("missing workflow run {run_id}"),
+            })?;
+        entry.status = status;
+        entry.updated_at_ms = updated_at_ms;
         self.save_manifest(&manifest)
     }
 
@@ -386,7 +502,7 @@ impl Store {
     }
 }
 
-fn read_record(path: &Path, max: u64) -> Result<Option<Vec<u8>>, StoreError> {
+pub(super) fn read_record(path: &Path, max: u64) -> Result<Option<Vec<u8>>, StoreError> {
     persist::reject_symlink(path)?;
     let io = |source| {
         StoreError::Persist(PersistError::Io {

@@ -250,7 +250,8 @@ fn explicit_path_outside_trusted_roots_is_rejected() {
     let home = tempfile::tempdir().expect("home");
     let project = tempfile::tempdir().expect("project");
     let outside = tempfile::tempdir().expect("outside");
-    write(outside.path(), "demo.rhai", &script("demo"));
+    // Even invalid UTF-8 must fail at the trust boundary before reading the file.
+    fs::write(outside.path().join("demo.rhai"), [0xff]).expect("write fixture");
 
     let untrusted = paths(home.path(), Some(project.path()), false);
     let error = resolve_by_path(

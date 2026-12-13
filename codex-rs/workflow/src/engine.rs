@@ -3,6 +3,7 @@
 //! Drives Rhai evaluation, host callbacks, cancellation, and phase-result
 //! collection for a single workflow run.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -184,12 +185,16 @@ pub fn run_workflow(params: WorkflowRunParams) -> WorkflowOutcome {
         ))
     });
 
-    engine.on_progress(move |_ops| {
+    // Each closure or embedded script has its own Rhai evaluation counter.
+    let operations = Cell::new(0_u64);
+    engine.on_progress(move |_| {
         if cancel.is_cancelled() {
-            Some(Dynamic::from(ControlToken::Cancelled))
-        } else {
-            None
+            return Some(Dynamic::from(ControlToken::Cancelled));
         }
+        let count = operations.get().saturating_add(1);
+        operations.set(count);
+        (max_ops > 0 && count > max_ops)
+            .then(|| Dynamic::from(ControlToken::Fatal("Too many operations".into())))
     });
 
     register_host_fns(&mut engine, &ctx);
@@ -204,7 +209,7 @@ pub fn run_workflow(params: WorkflowRunParams) -> WorkflowOutcome {
     };
 
     let mut scope = rhai::Scope::new();
-    let args_dyn = match rhai::serde::to_dynamic(&args) {
+    let args_dyn = match value_to_dynamic(&args) {
         Ok(d) => d,
         Err(e) => {
             return WorkflowOutcome::Failed {
@@ -269,7 +274,35 @@ fn dynamic_to_value(d: Dynamic) -> serde_json::Value {
 }
 
 fn value_to_dynamic(v: &serde_json::Value) -> ScriptResult<Dynamic> {
-    rhai::serde::to_dynamic(v).map_err(|e| runtime_error(format!("host result conversion: {e}")))
+    // With serde_json/arbitrary_precision, serializing a number emits a private
+    // map. Convert JSON recursively at both the script and host boundaries.
+    use serde_json::Value;
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Dynamic::from_int(i))
+            } else if n.is_f64() {
+                n.as_f64()
+                    .map(Dynamic::from_float)
+                    .ok_or_else(|| runtime_error("invalid JSON float"))
+            } else {
+                Err(runtime_error("JSON integer outside Rhai integer range"))
+            }
+        }
+        Value::Array(values) => values
+            .iter()
+            .map(value_to_dynamic)
+            .collect::<ScriptResult<rhai::Array>>()
+            .map(Dynamic::from_array),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| Ok((key.as_str().into(), value_to_dynamic(value)?)))
+            .collect::<ScriptResult<rhai::Map>>()
+            .map(Dynamic::from_map),
+        Value::Bool(value) => Ok(Dynamic::from_bool(*value)),
+        Value::String(value) => Ok(Dynamic::from(value.clone())),
+        Value::Null => Ok(Dynamic::UNIT),
+    }
 }
 
 fn inline_workflow_call(

@@ -7652,8 +7652,30 @@
     },
     "WorkflowAgentInfo": {
       "properties": {
+        "activity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agentId": {
           "type": "string"
+        },
+        "contextTokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "contextWindow": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "durationMs": {
           "format": "uint64",

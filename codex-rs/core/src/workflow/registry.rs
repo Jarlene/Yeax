@@ -64,7 +64,7 @@ pub(crate) struct ResolvedWorkflow {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct WorkflowListing {
+pub struct WorkflowListing {
     pub name: String,
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -516,7 +516,9 @@ pub(crate) fn resolve_by_path(
     } else {
         cwd.join(path)
     };
-    read_trusted_source(&candidate)?;
+    persist::reject_symlink(&candidate).map_err(|_| RegistryError::SymlinkRejected {
+        path: candidate.display().to_string(),
+    })?;
     let canonical = fs::canonicalize(&candidate).map_err(|error| RegistryError::Io {
         path: candidate.display().to_string(),
         error: error.to_string(),
@@ -724,7 +726,10 @@ pub(crate) fn read_trusted_source(path: &Path) -> Result<String, RegistryError> 
     })
 }
 
-fn parse_script(script: &str, path: Option<&Path>) -> Result<WorkflowMeta, RegistryError> {
+pub(super) fn parse_script(
+    script: &str,
+    path: Option<&Path>,
+) -> Result<WorkflowMeta, RegistryError> {
     let meta = extract_meta(script)?;
     validate_name(&meta.name)?;
     if let Some(path) = path {

@@ -1119,3 +1119,62 @@ fn json_encode_quotes_untrusted_strings() {
         other => panic!("expected Completed, got {other:?}"),
     }
 }
+
+#[test]
+fn cli_numeric_args_and_nested_calls_replay_without_a_resolver() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    for replay in [false, true] {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |request| {
+            assert!(!replay);
+            let WorkflowHostRequest::ResolveWorkflow { reply, .. } = request else {
+                panic!()
+            };
+            reply.send(Ok("complete(args.value + 1);".into())).unwrap();
+        });
+        let mut run = params(
+            r#"
+            let breadth = 4;
+            if args.breadth != () && args.breadth >= 2 && args.breadth <= 6 { breadth = args.breadth; }
+            complete([breadth, args.list[0] * 2.0, pipeline([1, 2], |previous, item, index|
+                workflow("increment", #{value: previous + index}))]);
+        "#,
+            if replay {
+                Journal::load(path.clone()).unwrap()
+            } else {
+                Journal::new(Some(path.clone()))
+            },
+            tx,
+        );
+        run.args = serde_json::json!({"breadth":5,"list":[0.5]});
+        let outcome = run_workflow(run);
+        host.join().unwrap();
+        assert!(
+            matches!(&outcome, WorkflowOutcome::Completed {result} if result == &serde_json::json!([5,1.0,[2,4]])),
+            "{outcome:?}"
+        );
+    }
+}
+#[test]
+fn pipeline_stages_share_the_run_operation_limit() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut run = params(
+        r#"
+        let items = [];
+        for i in 0..10 { items.push(i); }
+        pipeline(items, [|previous, item, index| {
+            for i in 0..100 { previous += item + index; }
+            previous
+        }]);
+        "#,
+        Journal::new(None),
+        tx,
+    );
+    run.max_ops = 2_000;
+
+    assert!(matches!(
+        run_workflow(run),
+        WorkflowOutcome::Failed { error } if error.contains("Too many operations")
+    ));
+}

@@ -69,28 +69,25 @@ impl App {
         }
         let is_session_header = cell.as_any().is::<history_cell::SessionInfoCell>();
         let cell: Arc<dyn HistoryCell> = cell.into();
-        // A workflow notification is a complete snapshot. Coalesce consecutive
-        // revisions while the previous card is still the visible history tail.
-        if self.overlay.is_none()
-            && let Some(run_id) = cell
-                .as_any()
-                .downcast_ref::<history_cell::WorkflowHistoryCell>()
-                .and_then(|card| card.run_id.as_ref())
-            && let Some(previous) = self.transcript_cells.last()
-            && previous
-                .as_any()
-                .downcast_ref::<history_cell::WorkflowHistoryCell>()
-                .is_some_and(|card| card.run_id.as_ref() == Some(run_id))
+        // A run has one retained card even when unrelated cells arrive between revisions.
+        if let Some(run_id) = cell
+            .as_any()
+            .downcast_ref::<history_cell::WorkflowHistoryCell>()
+            .and_then(|card| card.run_id.as_ref())
+            && let Some(index) = self.transcript_cells.iter().rposition(|old| {
+                old.as_any()
+                    .downcast_ref::<history_cell::WorkflowHistoryCell>()
+                    .is_some_and(|card| card.run_id.as_ref() == Some(run_id))
+            })
         {
-            let previous = Arc::clone(previous);
+            let previous = Arc::clone(&self.transcript_cells[index]);
             let updated = &cell;
-            let replaced = if tui.is_owned_screen() {
-                true
-            } else if self.native_history.contains(&previous) {
+            if self.native_history.contains(&previous) {
                 self.native_history
                     .consolidate(std::slice::from_ref(&previous), updated);
-                true
-            } else if let Some(tail) = &self.last_rendered_history_tail
+            } else if !tui.is_owned_screen()
+                && self.overlay.is_none()
+                && let Some(tail) = &self.last_rendered_history_tail
                 && tail.cell.ptr_eq(&Arc::downgrade(&previous))
             {
                 let width = self
@@ -112,19 +109,14 @@ impl App {
                         cell: Arc::downgrade(updated),
                         lines,
                     });
-                    true
-                } else {
-                    false
                 }
-            } else {
-                false
-            };
-            if replaced {
-                self.transcript_cells.pop();
-                self.transcript_cells.push(cell);
-                tui.frame_requester().schedule_frame();
-                return;
             }
+            self.transcript_cells[index] = cell;
+            if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
+                overlay.replace_cells(self.transcript_cells.clone());
+            }
+            tui.frame_requester().schedule_frame();
+            return;
         }
         if let Some(Overlay::Transcript(t)) = &mut self.overlay {
             t.insert_cell(cell.clone());

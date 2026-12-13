@@ -3537,3 +3537,93 @@ async fn workflow_capability_modes_limit_the_executable_registry() {
         }
     }
 }
+
+#[tokio::test]
+async fn workflow_inspection_is_available_in_all_mode_but_not_ordinary_turns() {
+    let ordinary = probe(|_| {}).await;
+    ordinary.assert_registered_lacks(&["inspect_path"]);
+    let all = probe_with(
+        |turn| {
+            update_config(turn, |config| {
+                config.workflow_capability_mode = Some("all".into())
+            });
+        },
+        ToolPlanInputs {
+            dynamic_tools: vec![dynamic_tool(None, "custom_client_action", false)],
+            ..Default::default()
+        },
+    )
+    .await;
+    all.assert_registered_contains(&["inspect_path", "custom_client_action"]);
+    all.assert_visible_contains(&["inspect_path"]);
+}
+
+#[tokio::test]
+async fn workflow_read_only_filters_indirect_sources_before_code_mode_and_search() {
+    let plan = probe_with(
+        |turn| {
+            set_features(
+                turn,
+                &[
+                    Feature::CodeMode,
+                    Feature::CodeModeOnly,
+                    Feature::CodeModeToolSearch,
+                    Feature::IncrementalTools,
+                    Feature::IncrementalExecTools,
+                ],
+            );
+            update_turn_settings_for_test(turn, |settings| {
+                let model = Arc::make_mut(&mut settings.model_info);
+                model.supports_search_tool = true;
+                model.use_responses_lite = true;
+            });
+            update_config(turn, |config| {
+                config.workflow_capability_mode = Some("read-only".into())
+            });
+        },
+        ToolPlanInputs {
+            tool_runtimes: vec![mcp_runtime(
+                "server",
+                "server",
+                "lookup",
+                ToolExposure::Deferred,
+            )],
+            dynamic_tools: vec![dynamic_tool(None, "custom_client_action", false)],
+            extension_tool_executors: vec![Arc::new(DeferredExtensionTool)],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(plan.tool_mode, ToolMode::CodeModeOnly);
+    let description = plan
+        .visible_specs
+        .iter()
+        .find_map(|spec| match spec {
+            ToolSpec::Freeform(tool) if tool.name == codex_code_mode::PUBLIC_TOOL_NAME => {
+                Some(&tool.description)
+            }
+            _ => None,
+        })
+        .expect("code mode");
+    assert!(description.contains("inspect_path"));
+    assert!(!description.contains("tools.exec_command"));
+    assert!(!description.contains("tools.mcp__"));
+    let lookup = ToolName::namespaced("server", "lookup").to_string();
+    let forbidden = [
+        lookup.as_str(),
+        "extension_echo",
+        "custom_client_action",
+        "tool_search",
+        "apply_patch",
+        "exec_command",
+        "write_stdin",
+    ];
+    plan.assert_registered_lacks(&forbidden);
+    assert_eq!(
+        plan.code_mode_tool_names.get("inspect_path"),
+        Some(&ToolName::plain("inspect_path"))
+    );
+    for tool in plan.code_mode_tool_names.values() {
+        assert!(!forbidden.contains(&tool.to_string().as_str()));
+    }
+}

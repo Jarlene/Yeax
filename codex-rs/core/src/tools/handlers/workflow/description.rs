@@ -25,7 +25,8 @@ its run id; this tool never polls for completion.\n\
 - {type: \"pause\", run_id?}: pause the only active run, or the named run.\n\
 - {type: \"stop\", run_id?}: stop the only active run, or the named run.\n\
 \n\
-Script surface: `parallel([{prompt: ...}, ...])` accepts an array of option \
+Before writing or editing scripts, read the create-workflow skill. Use `workflow(\"name\", args)` for inline composition with a shared budget and journal.\n\
+Script surface: `parallel([#{prompt: ...}, ...])` accepts an array of option \
 maps; `pipeline([...])` executes its items serially. `eval`, `timestamp`, \
 `sleep`, and `exit` are not available inside workflow scripts.\n\
 \n\

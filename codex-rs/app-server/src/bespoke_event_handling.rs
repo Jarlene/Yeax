@@ -4122,6 +4122,9 @@ pub(crate) fn workflow_notification(
                 phase: agent.phase,
                 model: agent.model,
                 state: agent.state,
+                activity: agent.activity,
+                context_tokens: agent.context_tokens,
+                context_window: agent.context_window,
                 tokens_used: agent.tokens_used,
                 duration_ms: agent.duration_ms,
             })

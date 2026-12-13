@@ -36,6 +36,9 @@ fn snapshot(status: RunStatus, revision: u64) -> WorkflowSnapshot {
             workflow_phase: Some("research".to_string()),
             started_at_ms: 1_000,
             finished_at_ms: None,
+            activity: None,
+            context_tokens: None,
+            context_window: None,
             tokens_used: 0,
         }],
         history: vec![HistoryRow {
@@ -129,4 +132,14 @@ fn event_never_contains_script_or_prompt_text() {
         assert!(!lowered.contains("prompt"));
         assert!(!lowered.contains("credential"));
     }
+}
+
+#[test]
+fn receipt_only_acknowledges_the_delivered_revision() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("notified-revision");
+    assert!(!already_notified(&path, 8));
+    std::fs::write(&path, "8").unwrap();
+    assert!(already_notified(&path, 8));
+    assert!(!already_notified(&path, 10));
 }

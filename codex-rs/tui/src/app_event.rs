@@ -933,6 +933,13 @@ pub(crate) enum AppEvent {
         replacement: String,
     },
 
+    /// Read a child without replacing the active thread or its workflow dashboard.
+    WorkflowAgentTranscript {
+        thread_id: ThreadId,
+        run_id: String,
+        agent_id: ThreadId,
+    },
+
     /// Run a workflow control command for the active thread via app-server.
     WorkflowCommand {
         thread_id: ThreadId,

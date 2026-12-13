@@ -2,6 +2,7 @@
 //!
 //! Launch and manage runs via the current thread's app-server. No model turn is required.
 
+mod agent_transcript;
 mod dashboard;
 
 use super::App;
@@ -17,7 +18,6 @@ use codex_app_server_protocol::WorkflowListParams;
 use codex_app_server_protocol::WorkflowListResponse;
 use codex_app_server_protocol::WorkflowPauseParams;
 use codex_app_server_protocol::WorkflowResumeParams;
-use codex_app_server_protocol::WorkflowRunSummary;
 use codex_app_server_protocol::WorkflowSaveParams;
 use codex_app_server_protocol::WorkflowSaveResponse;
 use codex_app_server_protocol::WorkflowStartParams;
@@ -49,6 +49,8 @@ pub(crate) enum WorkflowCommand {
     Start(WorkflowStartArgs),
     Complete(String),
     Overview,
+    Catalog,
+    Detail(String),
     Runs {
         include_completed: bool,
     },
@@ -75,7 +77,6 @@ pub(crate) enum WorkflowCommandError {
     InvalidAgentBudget(String),
     DuplicateFlag(&'static str),
     UnknownFlag(String),
-    InvalidArgsJson(String),
     /// A control command omitted `run_id` while the session has no single active run.
     MissingRunId,
 }
@@ -91,9 +92,6 @@ impl fmt::Display for WorkflowCommandError {
             ),
             Self::DuplicateFlag(flag) => write!(formatter, "{flag} was provided more than once"),
             Self::UnknownFlag(flag) => write!(formatter, "unknown workflow flag {flag:?}"),
-            Self::InvalidArgsJson(error) => {
-                write!(formatter, "workflow args must be a JSON object: {error}")
-            }
             Self::MissingRunId => formatter.write_str(
                 "run_id is required: pass it explicitly or keep exactly one active workflow run",
             ),
@@ -294,15 +292,7 @@ fn parse_start(tokens: &[String]) -> Result<WorkflowCommand, WorkflowCommandErro
     }
     let joined = rest.join(" ");
     if !joined.is_empty() {
-        let trimmed = joined.trim_start();
-        if trimmed.starts_with('{') || trimmed.starts_with('[') {
-            let value: Value = serde_json::from_str(joined.trim())
-                .map_err(|error| WorkflowCommandError::InvalidArgsJson(error.to_string()))?;
-            if !value.is_object() {
-                return Err(WorkflowCommandError::InvalidArgsJson(
-                    "expected a JSON object".to_string(),
-                ));
-            }
+        if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(joined.trim()) {
             start.args = Some(value);
         } else {
             start.args_text = Some(joined);
@@ -371,12 +361,13 @@ pub(crate) fn build_workflow_request(
                 .clone()
                 .or_else(|| start.args_text.clone().map(Value::String)),
         }),
-        WorkflowCommand::Complete(_) | WorkflowCommand::Overview => {
-            WorkflowRequest::List(WorkflowListParams {
-                thread_id: thread_id.to_string(),
-                include_completed: true,
-            })
-        }
+        WorkflowCommand::Complete(_)
+        | WorkflowCommand::Overview
+        | WorkflowCommand::Catalog
+        | WorkflowCommand::Detail(_) => WorkflowRequest::List(WorkflowListParams {
+            thread_id: thread_id.to_string(),
+            include_completed: true,
+        }),
         WorkflowCommand::Runs { include_completed } => WorkflowRequest::List(WorkflowListParams {
             thread_id: thread_id.to_string(),
             include_completed: *include_completed,
@@ -417,6 +408,11 @@ pub(crate) fn build_workflow_request(
 pub(crate) fn render_request_error(error: &TypedRequestError) -> Vec<String> {
     match error {
         TypedRequestError::Server { method, source } => {
+            if crate::app_server_session::is_method_not_found(error) {
+                return vec![format!(
+                    "This App Server does not support {method}. Update the server or start Yeax locally with --no-daemon."
+                )];
+            }
             let data = source
                 .data
                 .as_ref()
@@ -446,7 +442,7 @@ enum WorkflowRequestOutcome {
     Saved(WorkflowSaveResponse),
 }
 
-fn completions(text: &str, list: &WorkflowListResponse) -> Vec<String> {
+fn completions(text: &str, list: &WorkflowListResponse, efforts: &[String]) -> Vec<String> {
     let Some(input) = text.strip_prefix("/workflow ") else {
         return Vec::new();
     };
@@ -481,6 +477,7 @@ fn completions(text: &str, list: &WorkflowListResponse) -> Vec<String> {
                             run.status.as_str(),
                             "complete" | "failed" | "cancelled" | "interrupted" | "budget_limited"
                         ),
+                        "save" => !list.names.contains(&run.name),
                         _ => true,
                     }
             })
@@ -514,7 +511,7 @@ fn completions(text: &str, list: &WorkflowListResponse) -> Vec<String> {
     if awaiting_effort || prefix.starts_with("--effort=") {
         let value = prefix.strip_prefix("--effort=").unwrap_or(prefix);
         let before = &text[..text.len() - value.len()];
-        return ["none", "minimal", "low", "medium", "high", "xhigh"]
+        return efforts
             .iter()
             .filter(|item| item.starts_with(value))
             .map(|item| format!("{before}{item} "))
@@ -579,6 +576,7 @@ impl App {
             return;
         }
         self.workflow_cards.select_thread(&thread_id.to_string());
+        self.chat_widget.set_workflow_catalog(&response.catalog);
         self.workflow_cards.names = response.names;
         for snapshot in &response.snapshots {
             self.apply_workflow_update(snapshot);
@@ -587,10 +585,65 @@ impl App {
             .apply_summaries(&response.runs, Instant::now());
     }
 
+    fn show_workflow_catalog(
+        &mut self,
+        thread_id: ThreadId,
+        entries: Vec<codex_app_server_protocol::WorkflowCatalogEntry>,
+    ) {
+        use crate::bottom_pane::{SelectionItem, SelectionViewParams};
+        let mut items = vec![SelectionItem {
+            name: "View runs".into(),
+            actions: vec![Box::new(move |tx| {
+                tx.send(AppEvent::WorkflowCommand {
+                    thread_id,
+                    command: WorkflowCommand::Runs {
+                        include_completed: true,
+                    },
+                })
+            })],
+            dismiss_on_select: true,
+            ..Default::default()
+        }];
+        items.extend(entries.into_iter().map(|entry| {
+            let name = entry.name;
+            let info = [Some(entry.description), entry.when_to_use, entry.path]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            SelectionItem {
+                name: format!("/{name}"),
+                category_tag: Some(entry.scope),
+                search_value: Some(format!("{name} {info}")),
+                description: Some(info),
+                actions: vec![Box::new(move |tx| {
+                    tx.send(AppEvent::WorkflowDraft(format!("/workflow {name} ")))
+                })],
+                dismiss_on_select: true,
+                ..Default::default()
+            }
+        }));
+        self.chat_widget.show_selection_view(SelectionViewParams {
+            title: Some("Workflows".into()),
+            is_searchable: true,
+            search_mode: crate::bottom_pane::SearchMode::Fuzzy,
+            search_placeholder: Some("Search by workflow name or description".into()),
+            items,
+            ..SelectionViewParams::picker()
+        });
+    }
+
     fn show_workflow_completions(&mut self, original: String, response: &WorkflowListResponse) {
         use crate::bottom_pane::SelectionItem;
         use crate::bottom_pane::SelectionViewParams;
-        let items: Vec<_> = completions(&original, response)
+        let efforts: Vec<_> = self
+            .chat_widget
+            .current_model_preset()
+            .into_iter()
+            .flat_map(|preset| preset.supported_reasoning_efforts)
+            .map(|entry| entry.effort.to_string())
+            .collect();
+        let items: Vec<_> = completions(&original, response, &efforts)
             .into_iter()
             .map(|replacement| {
                 let original = original.clone();
@@ -640,6 +693,7 @@ impl App {
             self.show_workflow_completions(
                 text.clone(),
                 &WorkflowListResponse {
+                    catalog: vec![],
                     names: self.workflow_cards.names.clone(),
                     runs: vec![],
                     snapshots: vec![],
@@ -720,11 +774,16 @@ impl App {
         let now = Instant::now();
         let lines = match result {
             Ok(Ok(WorkflowRequestOutcome::List(response))) => {
+                self.chat_widget.set_workflow_catalog(&response.catalog);
                 self.workflow_cards.names = response.names.clone();
                 for snapshot in &response.snapshots {
                     self.workflow_cards.apply_update(snapshot, now);
                 }
                 self.workflow_cards.apply_summaries(&response.runs, now);
+                if matches!(command, WorkflowCommand::Catalog) && !response.catalog.is_empty() {
+                    self.show_workflow_catalog(thread_id, response.catalog);
+                    return;
+                }
                 if matches!(command, WorkflowCommand::Overview) {
                     let cards = self.workflow_cards.cards();
                     let cell = WorkflowHistoryCell::dashboard(&cards, now, &response.names);
@@ -735,21 +794,49 @@ impl App {
                     self.show_workflow_completions(original, &response);
                     return;
                 }
+                let workflow_agents: std::collections::BTreeSet<_> = response
+                    .snapshots
+                    .iter()
+                    .flat_map(|run| &run.agents)
+                    .map(|agent| agent.agent_id.as_str())
+                    .collect();
+                let standalone = self
+                    .agent_navigation
+                    .visible_threads()
+                    .into_iter()
+                    .filter(|(id, entry)| {
+                        Some(*id) != self.primary_thread_id
+                            && entry.is_running
+                            && !entry.is_closed
+                            && !workflow_agents.contains(id.to_string().as_str())
+                    })
+                    .map(|(id, _)| (id, self.thread_label(id)))
+                    .collect();
                 let view = dashboard::Dashboard::new(
                     thread_id,
                     self.app_event_tx.clone(),
                     self.workflow_cards.subscribe(),
                     response.names,
-                );
+                )
+                .with_threads(standalone);
+                let view = match command {
+                    WorkflowCommand::Detail(id) => view.focus(id),
+                    _ => view,
+                };
                 self.chat_widget.show_bottom_pane_view(Box::new(view));
                 return;
             }
             Ok(Ok(WorkflowRequestOutcome::Control(response))) => {
                 self.workflow_cards
                     .apply_summaries(std::slice::from_ref(&response.run), now);
-                vec![control_summary_line(&response.run)]
+                // Keep the acknowledgement and subsequent snapshots on the same card.
+                if let Some(card) = self.workflow_cards.card(&response.run.run_id) {
+                    self.insert_workflow_cell(WorkflowHistoryCell::from_card(card, now));
+                }
+                return;
             }
             Ok(Ok(WorkflowRequestOutcome::Saved(response))) => {
+                self.workflow_cards.hydrated_thread = None;
                 vec![format!(
                     "saved workflow to {} (project scope)",
                     response.path
@@ -783,6 +870,7 @@ impl App {
         if let Some(card) = self.workflow_cards.card(&notification.run_id) {
             let cell = WorkflowHistoryCell::from_card(card, now);
             self.insert_workflow_cell(cell);
+            self.refresh_agent_picker();
         }
     }
 
@@ -790,14 +878,6 @@ impl App {
         self.app_event_tx
             .send(AppEvent::InsertHistoryCell(Box::new(cell)));
     }
-}
-
-fn control_summary_line(run: &WorkflowRunSummary) -> String {
-    let phase = run.phase.as_deref().unwrap_or("-");
-    format!(
-        "workflow {} {} [{}] phase={} agents={}",
-        run.run_id, run.name, run.status, phase, run.agent_count
-    )
 }
 
 #[cfg(test)]

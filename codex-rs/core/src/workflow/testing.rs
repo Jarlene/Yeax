@@ -122,8 +122,11 @@ impl AgentSpawner for MockSpawner {
         })
     }
 
-    fn git_diff_since(&self, _commit: &str) -> Result<String, HostError> {
-        Ok(String::new())
+    fn git_diff_since<'a>(
+        &'a self,
+        _commit: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(String::new()) })
     }
 }
 

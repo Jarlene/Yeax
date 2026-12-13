@@ -38,6 +38,9 @@ fn notification(run_id: &str, revision: u64, status: &str) -> WorkflowUpdatedNot
         active_agents: 1,
         current_agent_label: Some("researcher".to_string()),
         agents: vec![WorkflowAgentInfo {
+            activity: None,
+            context_tokens: None,
+            context_window: None,
             agent_id: "agent-1".to_string(),
             label: "researcher".to_string(),
             phase: Some("Research".to_string()),
@@ -236,4 +239,24 @@ fn workflow_dashboard_receives_updates_and_resets_on_thread_switch() {
         store.apply_update(&notification("run", 1, "complete"), now),
         WorkflowCardChange::Applied
     );
+}
+
+#[test]
+fn workflow_dashboard_and_agent_pager_share_newest_first_updates() {
+    let now = Instant::now();
+    let mut store = WorkflowCardStore::default();
+    store.apply_update(&notification("wf_100", 1, "active"), now);
+    let dashboard = store.subscribe();
+    let pager = store.subscribe();
+    store.apply_update(&notification("wf_200", 1, "active"), now);
+    store.apply_update(&notification("wf_100", 2, "complete"), now);
+    for reader in [&dashboard, &pager] {
+        let cards = reader.borrow();
+        assert_eq!(cards[0].run_id, "wf_200");
+        assert_eq!(cards[1].status, "complete");
+    }
+    drop(pager);
+    assert!(store.clear("wf_200"));
+    assert_eq!(dashboard.borrow().len(), 1);
+    assert_eq!(dashboard.borrow()[0].run_id, "wf_100");
 }

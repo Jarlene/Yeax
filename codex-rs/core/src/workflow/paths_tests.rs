@@ -119,7 +119,7 @@ fn session_root_is_stable_across_rollout_changes() {
 }
 
 #[test]
-fn no_grok_path_component_is_produced() {
+fn project_scripts_stay_separate_from_rollout_and_home_data() {
     let paths = WorkflowPaths::resolve_with_git_root(
         home(),
         Some(Path::new("/repo")),
@@ -127,15 +127,17 @@ fn no_grok_path_component_is_produced() {
         Some(Path::new("/work/rollout/session.jsonl")),
     )
     .expect("resolve");
-    let display = format!(
-        "{} {} {} {} {}",
-        paths.user_dir().display(),
-        paths.bundled_dir().display(),
-        paths.project_dir().unwrap().display(),
-        paths.session_root().display(),
-        paths.run_dir("r").unwrap().display()
+    assert_eq!(
+        paths.project_dir(),
+        Some(Path::new("/repo/.codex/workflows"))
     );
-    assert!(!display.contains(".grok"));
+    assert_eq!(paths.user_dir(), home().join("workflows"));
+    assert_eq!(paths.bundled_dir(), home().join("bundled/workflows"));
+    assert_eq!(paths.session_root(), Path::new("/work/rollout/workflows/s"));
+    assert_eq!(
+        paths.run_dir("r").unwrap(),
+        Path::new("/work/rollout/workflows/s/r")
+    );
 }
 
 #[test]

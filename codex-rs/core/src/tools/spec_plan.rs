@@ -1130,7 +1130,11 @@ fn register_code_mode_executors(
             codex_code_mode::ImageDetailVisibility::Visible
         };
     let features = &turn_context.config.features;
-    let incremental_exec_enabled = model_info.use_responses_lite
+    // Restricted children replace inherited catalogs on each request. Include
+    // their small set of nested definitions in the current exec declaration.
+    let restricted = restricted_workflow_mode(turn_context).is_some();
+    let incremental_exec_enabled = !restricted
+        && model_info.use_responses_lite
         && features.enabled(Feature::IncrementalTools)
         && features.enabled(Feature::IncrementalExecTools)
         && tool_mode == ToolMode::CodeModeOnly;
@@ -1146,6 +1150,19 @@ fn register_code_mode_executors(
             incremental_exec_enabled,
             model_messages.code_mode(),
         );
+    let exec_description = if restricted {
+        exec_description
+            .replace(
+                "await tools.exec_command(...)",
+                r#"await tools.inspect_path({path: "."})"#,
+            )
+            .replace(
+                ", for example `await tools.mcp__ologs__get_profile(...)`",
+                "",
+            )
+    } else {
+        exec_description
+    };
     let exec_definitions = incremental_exec_enabled.then(|| Arc::new(exec_definitions));
     let execute_handler = CodeModeExecuteHandler::new(
         create_code_mode_tool(exec_description),
@@ -1257,8 +1274,15 @@ fn add_core_tool_sources(context: &CoreToolPlanContext<'_>, registry: &mut ToolR
 
     // Build the restricted toolset before Code Mode and tool search index the
     // registry. Hiding direct specs alone would leave indirect calls available.
-    if let Some(mode) = restricted_workflow_mode(context.turn_context) {
+    if context
+        .turn_context
+        .config
+        .workflow_capability_mode
+        .is_some()
+    {
         registry.add(crate::tools::handlers::WorkflowReadHandler);
+    }
+    if let Some(mode) = restricted_workflow_mode(context.turn_context) {
         if context.turn_context.config.update_plan_enabled {
             registry.add(PlanHandler);
         }

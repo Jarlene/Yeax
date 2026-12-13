@@ -874,6 +874,7 @@ impl LocalAgentControl {
                     &options,
                     &config,
                     multi_agent_version,
+                    None,
                 )
                 .await
                 .map_err(|err| err.with_agent_context(AgentErrorContext::ForkHistory))?;

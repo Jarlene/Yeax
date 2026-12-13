@@ -11,6 +11,11 @@
 //! `AgentControl::send(TriggerTurn)`, and waits for the run hub to observe the
 //! terminal turn.
 
+#[path = "child.rs"]
+mod child;
+#[path = "isolation.rs"]
+mod isolation;
+use super::host_service::intersect_capability_modes;
 use super::host_service::now_ms;
 use super::tracker::AgentPhase;
 use super::tracker::Tracker;
@@ -18,6 +23,8 @@ use crate::agent::host::AgentUsageAccounting;
 use crate::agent::host::AgentUsageReport;
 use crate::agent::host::UsageAccountingDecision;
 use crate::agent::types::SpawnAgentForkMode;
+pub(crate) use child::ChildProgress;
+use child::Identity;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemSandboxKind;
@@ -162,14 +169,15 @@ impl WorkflowRunRunner for EngineRunner {
                     };
                 }
             };
-            let journal_path = match context.paths.run_dir(&context.run_id) {
-                Ok(dir) => dir.join("journal.jsonl"),
+            let run_dir = match context.paths.run_dir(&context.run_id) {
+                Ok(dir) => dir,
                 Err(error) => {
                     return WorkflowOutcome::Failed {
                         error: error.to_string(),
                     };
                 }
             };
+            let journal_path = run_dir.join("journal.jsonl");
             let journal = match tokio::task::spawn_blocking(move || {
                 let mut journal = Journal::load(journal_path)?;
                 if let Some(detail) = context.previous_failure {
@@ -197,6 +205,7 @@ impl WorkflowRunRunner for EngineRunner {
                 .unwrap_or_else(PoisonError::into_inner)
                 .reconcile_agents_used(journal.agent_reservation_count());
             let spawner = Arc::new(Spawner {
+                run_dir,
                 registry: Arc::clone(&registry),
                 anchor: Arc::clone(&anchor),
                 template,
@@ -301,6 +310,7 @@ async fn drain_children(anchor: &CodexThread, hub: &WorkflowOutcomeHub, run_id: 
 }
 
 struct Spawner {
+    run_dir: std::path::PathBuf,
     registry: Arc<WorkflowRegistry>,
     anchor: Arc<CodexThread>,
     template: ChildSpawnTemplate,
@@ -330,6 +340,7 @@ impl AgentSpawner for Spawner {
         let cancel = self.cancel.clone();
         let names = Arc::clone(&self.names);
         let effort = self.effort.clone();
+        let run_dir = self.run_dir.clone();
         let allow_fork_context = self.allow_fork_context;
         Box::pin(async move {
             if cancel.is_cancelled() {
@@ -358,28 +369,20 @@ impl AgentSpawner for Spawner {
                     "fork_context is restricted to built-in workflows".into(),
                 ));
             }
-            let resume_from = if let Some(id) = &opts.resume_from {
-                // A script can reuse its own child history only. Accepting any
-                // known thread ID would expose unrelated user conversations.
-                let known = tracker
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .snapshot()
-                    .agents
-                    .iter()
-                    .any(|row| row.agent_id == *id && row.phase != AgentPhase::Running);
-                if !known {
-                    return Err(HostError::Failed(
-                        "resume_from must identify a finished child in this run".into(),
-                    ));
-                }
-                Some(
-                    ThreadId::from_string(id)
-                        .map_err(|error| HostError::Failed(error.to_string()))?,
-                )
-            } else {
-                None
-            };
+            let previous = opts
+                .resume_from
+                .as_deref()
+                .map(|id| {
+                    Identity::load(
+                        &run_dir,
+                        id,
+                        opts.agent_type.as_deref(),
+                        opts.model.as_deref(),
+                    )
+                })
+                .transpose()?;
+            let resume_from = previous.as_ref().map(|old| (old.thread, old.history_mode));
+            let original_tree = previous.as_ref().and_then(|old| old.worktree);
             let fork_history = opts.fork_context || resume_from.is_some();
             let schema = match opts.output_schema.as_ref() {
                 Some(schema) => Some(
@@ -408,31 +411,39 @@ impl AgentSpawner for Spawner {
                 names.entry(run_id.clone()).or_default().next(&label)
             };
             let scope = workflow_scope(&run_id);
-            let role = opts.agent_type.filter(|role| role != "general-purpose");
+            let role = previous
+                .as_ref()
+                .and_then(|old| old.role.clone())
+                .or(opts.agent_type)
+                .filter(|role| role != "general-purpose");
+            let model = previous
+                .as_ref()
+                .map(|old| old.model.clone())
+                .or(opts.model);
             let effort = opts
                 .effort
                 .or(effort)
                 .map(|name| name.parse())
                 .transpose()
                 .map_err(HostError::Failed)?;
-            let template =
-                if fork_history || opts.model.is_some() || effort.is_some() || role.is_some() {
-                    capture_template_from_thread(
-                        &anchor,
-                        &format!("workflow-{run_id}"),
-                        ThreadCreateRequest {
-                            task_name: task_name.clone(),
-                            fork_mode: fork_history.then_some(SpawnAgentForkMode::FullHistory),
-                            agent_type: role,
-                            model: opts.model,
-                            reasoning_effort: effort,
-                        },
-                    )
-                    .await
-                    .map_err(|error| HostError::Failed(error.to_string()))?
-                } else {
-                    template
-                };
+            let template = if fork_history || model.is_some() || effort.is_some() || role.is_some()
+            {
+                capture_template_from_thread(
+                    &anchor,
+                    &format!("workflow-{run_id}"),
+                    ThreadCreateRequest {
+                        task_name: task_name.clone(),
+                        fork_mode: fork_history.then_some(SpawnAgentForkMode::FullHistory),
+                        agent_type: role,
+                        model,
+                        reasoning_effort: effort,
+                    },
+                )
+                .await
+                .map_err(|error| HostError::Failed(error.to_string()))?
+            } else {
+                template
+            };
             let (mut settings, agent_path) =
                 prepare_detached_in_scope(&template, &scope, &task_name)
                     .map_err(|error| HostError::Failed(error.to_string()))?;
@@ -441,11 +452,23 @@ impl AgentSpawner for Spawner {
                 .services
                 .local_agent_runtime
                 .generate_thread_id();
+            let requested = intersect_capability_modes(
+                opts.capability_mode.as_deref(),
+                previous.as_ref().map(|old| old.capability_mode.as_str()),
+            )?;
+            let ceiling = intersect_capability_modes(
+                settings.config.workflow_role_capability_mode.as_deref(),
+                settings.config.workflow_capability_mode.as_deref(),
+            )?;
+            let capability_mode =
+                intersect_capability_modes(requested.as_deref(), ceiling.as_deref())?
+                    .unwrap_or_else(|| "all".to_owned());
             prepare_capabilities(
                 &mut settings,
-                opts.capability_mode,
-                opts.isolation_worktree,
+                &capability_mode,
+                opts.isolation_worktree || original_tree.is_some(),
                 thread_id,
+                original_tree,
             )
             .await?;
             tracing::debug!(
@@ -489,11 +512,15 @@ impl AgentSpawner for Spawner {
                     thread_id,
                     cancel: cancel.clone(),
                 })),
+                progress: Some(ChildProgress {
+                    tracker: Arc::downgrade(&row.tracker),
+                    id: row.thread_id.clone(),
+                }),
                 workflow_run: Some(run_id.clone()),
                 resume_from,
             };
             hub.register(&run_id, &thread_id.to_string());
-            Box::pin(create_host_child(
+            let spawned = Box::pin(create_host_child(
                 &anchor,
                 settings,
                 agent_path,
@@ -502,6 +529,18 @@ impl AgentSpawner for Spawner {
             ))
             .await
             .map_err(|error| HostError::Failed(error.to_string()))?;
+            let identity = Identity {
+                thread: thread_id,
+                role: template.role_name().map(str::to_owned),
+                model: spawned.config.model,
+                capability_mode,
+                history_mode: spawned.config.history_mode,
+                worktree: original_tree.or_else(|| opts.isolation_worktree.then_some(thread_id)),
+            };
+            row.tracker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set_agent_model(&row.thread_id, identity.model.clone());
             let started = Instant::now();
             let send = anchor.session.services.agent_control.send(SendRequest {
                 caller: anchor.session.thread_id,
@@ -631,6 +670,7 @@ impl AgentSpawner for Spawner {
             } else {
                 AgentPhase::Completed
             };
+            identity.save(&run_dir)?;
             Ok(AgentResult {
                 agent_id: thread_id.to_string(),
                 success: outcome.success,
@@ -642,8 +682,8 @@ impl AgentSpawner for Spawner {
         })
     }
 
-    fn git_diff_since(&self, commit: &str) -> Result<String, HostError> {
-        git_diff_since(self.template.config().cwd.as_path(), commit)
+    fn git_diff_since<'a>(&'a self, commit: &'a str) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(git_diff_since(self.template.config().cwd.as_path(), commit))
     }
 }
 
@@ -817,23 +857,27 @@ fn completed_output(output: &Option<String>) -> serde_json::Value {
 /// are scoped to the new checkout.
 async fn prepare_capabilities(
     settings: &mut crate::thread_spawn::ChildSpawnSettings,
-    mode: Option<String>,
+    mode: &str,
     isolated: bool,
     thread_id: ThreadId,
+    original_tree: Option<ThreadId>,
 ) -> Result<(), HostError> {
     use crate::environment_selection::TurnEnvironmentState;
     use codex_protocol::protocol::EnvironmentConfigState;
     use codex_utils_path_uri::PathUri;
 
     let config = &mut settings.config;
-    let read_only = matches!(mode.as_deref(), Some("read-only" | "execute"));
-    config.workflow_capability_mode = mode;
+    let read_only = matches!(mode, "read-only" | "execute");
+    config.workflow_capability_mode = Some(mode.to_owned());
     if !read_only && !isolated {
         return Ok(());
     }
     let permissions = &mut config.permissions;
     let mut fs = permissions.file_system_sandbox_policy();
-    let worktree = config.cwd.join(format!(".workflow-{thread_id}"));
+    let worktree = config
+        .cwd
+        .join(format!(".workflow-{}", original_tree.unwrap_or(thread_id)));
+    let mut child_cwd = worktree.clone();
     if isolated {
         if settings
             .options
@@ -847,17 +891,14 @@ async fn prepare_capabilities(
                 "worktree isolation requires a single local environment".into(),
             ));
         }
-        if !fs.can_write_local_path_with_cwd(worktree.as_path(), config.cwd.as_path())
-            || !fs.can_write_local_path_with_cwd(
-                config.cwd.join(".git/worktrees").as_path(),
-                config.cwd.as_path(),
-            )
-            || !config.cwd.join(".git").is_dir()
-        {
-            return Err(HostError::Unsupported(
-                "worktree isolation requires a writable git checkout and git metadata".into(),
-            ));
-        }
+        let relative_cwd = isolation::prepare(
+            config.cwd.as_path(),
+            worktree.as_path(),
+            &fs,
+            original_tree.is_some(),
+        )
+        .await?;
+        child_cwd = worktree.join(relative_cwd);
     }
     if fs.kind != FileSystemSandboxKind::Restricted {
         fs = FileSystemSandboxPolicy::read_only();
@@ -878,29 +919,8 @@ async fn prepare_capabilities(
         ))
         .map_err(|error| HostError::Failed(error.to_string()))?;
     if isolated {
-        let output = tokio::process::Command::new("git")
-            .current_dir(config.cwd.as_path())
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "worktree",
-                "add",
-                "--detach",
-            ])
-            .arg(worktree.as_path())
-            .arg("HEAD")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|error| HostError::Failed(error.to_string()))?;
-        if !output.status.success() {
-            return Err(HostError::Failed(format!(
-                "git worktree add: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        config.cwd = worktree;
-        config.workspace_roots = vec![config.cwd.clone()];
+        config.cwd = child_cwd;
+        config.workspace_roots = vec![worktree.clone()];
         permissions.set_workspace_roots(config.workspace_roots.clone());
     }
     if let Some(snapshot) = &mut settings.options.environments {
@@ -913,7 +933,7 @@ async fn prepare_capabilities(
             let selection = &mut environment.selection;
             if isolated {
                 selection.cwd = PathUri::from_abs_path(&config.cwd);
-                selection.workspace_roots = vec![selection.cwd.clone()];
+                selection.workspace_roots = vec![PathUri::from_abs_path(&worktree)];
             }
             if let EnvironmentConfigState::Ready(environment_config) = &mut selection.config {
                 environment_config.permission_profile =

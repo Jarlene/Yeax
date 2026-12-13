@@ -824,3 +824,30 @@ fn built_in_config_file_contents_resolves_explorer_only() {
         None
     );
 }
+
+#[tokio::test]
+async fn workflow_role_ceiling_is_separate_from_the_active_tool_mode() {
+    let (home, mut config) = test_config_with_cli_overrides(Vec::new()).await;
+    for (mode, expected) in [("readWrite", Some("read-write")), ("unknown", None)] {
+        let path = write_role_config(
+            &home,
+            &format!("review-{mode}.toml"),
+            &format!("capability_mode = \"{mode}\"\ndeveloper_instructions = \"Review only\""),
+        )
+        .await;
+        config.agent_roles.insert(
+            "review".into(),
+            AgentRoleConfig {
+                config_file: Some(path),
+                ..Default::default()
+            },
+        );
+        let result = apply_role_to_config(&mut config, Some("review")).await;
+        assert_eq!(result.is_ok(), expected.is_some());
+        assert_eq!(config.workflow_capability_mode, None);
+        assert_eq!(
+            config.workflow_role_capability_mode.as_deref(),
+            Some("read-write")
+        );
+    }
+}

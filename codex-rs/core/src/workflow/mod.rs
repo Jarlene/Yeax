@@ -23,6 +23,7 @@ pub(crate) mod outcome_hub;
 pub(crate) mod paths;
 pub(crate) mod persist;
 pub(crate) mod registry;
+mod reminders;
 pub(crate) mod request_service;
 pub(crate) mod run_manager;
 pub(crate) mod runtime;
@@ -35,6 +36,7 @@ pub(crate) mod tracker;
 pub use manager::WorkflowControlError;
 pub use paths::WorkflowPathError;
 pub(crate) use paths::WorkflowPaths;
+pub use registry::WorkflowListing;
 pub(crate) use request_service::{RequestService, WorkflowRequest};
 pub use run_manager::WorkflowManager;
 pub use run_manager::WorkflowRunSummary;
@@ -67,6 +69,14 @@ pub(crate) async fn manager_for_session(
                     bundled_dir = %paths.bundled_dir().display(),
                     "workflow bundled asset install failed"
                 );
+            }
+            if let Err(error) = assets::refresh_remote(
+                paths.bundled_dir(),
+                session.get_config().await.http_client_factory(),
+            )
+            .await
+            {
+                tracing::warn!(error = %error, "using cached workflows after bundle update failed");
             }
             let limits = WorkflowLimits::from_config(Some(&session.workflow_config().await));
             let state = session

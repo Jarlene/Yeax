@@ -117,3 +117,23 @@ fn oversized_schema_is_rejected() {
         SchemaError::TooLarge { .. }
     ));
 }
+
+#[test]
+fn accepts_scalar_outputs_and_uses_the_final_json_block() {
+    let schema = SchemaContract::parse(json!({})).unwrap();
+    for input in ["42", "true", "null", r#""a""#] {
+        assert_eq!(
+            schema.validate_text(input).unwrap(),
+            serde_json::from_str::<Value>(input).unwrap()
+        );
+    }
+    assert_eq!(
+        schema
+            .validate_text("```json\n42\n```\n```json\n43\n```")
+            .unwrap(),
+        json!(43)
+    );
+    let large = format!("\"{}\"", "x".repeat(MAX_OUTPUT_BYTES - 2));
+    assert!(schema.validate_text(&large).is_ok());
+    assert!(schema.validate_text(&(large + " ")).is_err());
+}

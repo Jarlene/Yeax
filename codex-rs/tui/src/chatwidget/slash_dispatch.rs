@@ -54,6 +54,13 @@ impl ChatWidget {
         self.bottom_pane.record_pending_slash_command_history();
     }
 
+    pub(crate) fn set_workflow_catalog(
+        &mut self,
+        catalog: &[codex_app_server_protocol::WorkflowCatalogEntry],
+    ) {
+        self.bottom_pane.set_workflow_catalog(catalog);
+    }
+
     fn dispatch_workflow_command(&mut self, command: crate::app::workflows::WorkflowCommand) {
         let Some(thread_id) = self.thread_id else {
             self.add_info_message(
@@ -642,9 +649,7 @@ impl ChatWidget {
                 self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Overview);
             }
             SlashCommand::Workflows => {
-                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Runs {
-                    include_completed: true,
-                });
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Catalog);
             }
             SlashCommand::TestApproval => {
                 use std::collections::HashMap;
@@ -1188,13 +1193,12 @@ impl ChatWidget {
                 self.select_pet_by_id(args);
             }
             SlashCommand::DeepResearch if !trimmed.is_empty() => {
-                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Start(
-                    crate::app::workflows::WorkflowStartArgs {
-                        name: "deep-research".into(),
-                        args: Some(serde_json::json!({"query":trimmed})),
-                        ..Default::default()
-                    },
-                ));
+                match crate::app::workflows::parse_workflow_command(&format!(
+                    "deep-research {trimmed}"
+                )) {
+                    Ok(command) => self.dispatch_workflow_command(command),
+                    Err(error) => self.add_error_message(error.to_string()),
+                }
                 self.append_message_history_entry(format!("/deep-research {trimmed}"));
             }
             SlashCommand::Workflow => {
@@ -1207,9 +1211,7 @@ impl ChatWidget {
                 }
             }
             SlashCommand::Workflows => {
-                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Runs {
-                    include_completed: true,
-                });
+                self.dispatch_workflow_command(crate::app::workflows::WorkflowCommand::Catalog);
             }
             _ => self.dispatch_command_from_source(cmd, source),
         }

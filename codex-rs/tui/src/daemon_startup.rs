@@ -129,6 +129,7 @@ pub(super) async fn compatibility_warning(
     target: &AppServerTarget,
     config: &Config,
     cli_kv_overrides: &[(String, toml::Value)],
+    implicit_connection: bool,
 ) -> Result<Option<String>, CompatibilityError> {
     let AppServerTarget::LocalDaemon {
         allow_embedded_fallback,
@@ -153,55 +154,60 @@ pub(super) async fn compatibility_warning(
             Some((name.to_string(), value.as_bool()?))
         })
         .collect();
+    // A managed stock Codex daemon can have the same version as Yeax but lack
+    // workflow RPCs. Only automatically selected local servers may be replaced.
+    let check_workflows = implicit_connection && config.features.enabled(Feature::Workflows);
     let mut restart_features = None;
     let check = async {
         // Connect even without overrides so startup can recover from an unreachable daemon.
         let client = app_server_connection::connect(target)
             .await
             .map_err(|_| "could not connect to check daemon feature settings".to_string())?;
-        if requested.is_empty() {
-            let _ = client.shutdown().await;
-            return Ok(());
-        }
-        // Both legacy managed config and current requirements override CLI flags.
-        let layers = crate::config_update::read_effective_config_if_supported(
-            client.request_handle(),
-            config.cwd.as_path(),
-        )
-        .await
-        .map_err(|_| "could not read daemon configuration".to_string())?
-        .and_then(|config| config.layers)
-        .unwrap_or_default();
-        for layer in layers.iter().filter(|layer| {
-            layer["disabledReason"].is_null()
-                && matches!(
-                    layer["name"]["type"].as_str(),
-                    Some("legacyManagedConfigTomlFromFile" | "legacyManagedConfigTomlFromMdm")
-                )
-        }) {
-            requested.retain(|name, _| layer["config"]["features"].get(name).is_none());
-        }
-        match client
-            .request_handle()
-            .request_typed::<ConfigRequirementsReadResponse>(
-                ClientRequest::ConfigRequirementsRead {
-                    request_id: RequestId::String("tui-daemon-requirements".to_string()),
-                    params: None,
-                },
+        if !requested.is_empty() {
+            // Both legacy managed config and current requirements override CLI flags.
+            let layers = crate::config_update::read_effective_config_if_supported(
+                client.request_handle(),
+                config.cwd.as_path(),
             )
             .await
-        {
-            Ok(response) => {
-                if let Some(required) = response.requirements.and_then(|r| r.feature_requirements) {
-                    requested.retain(|name, _| !required.contains_key(name));
+            .map_err(|_| "could not read daemon configuration".to_string())?
+            .and_then(|config| config.layers)
+            .unwrap_or_default();
+            for layer in layers.iter().filter(|layer| {
+                layer["disabledReason"].is_null()
+                    && matches!(
+                        layer["name"]["type"].as_str(),
+                        Some("legacyManagedConfigTomlFromFile" | "legacyManagedConfigTomlFromMdm")
+                    )
+            }) {
+                requested.retain(|name, _| layer["config"]["features"].get(name).is_none());
+            }
+            match client
+                .request_handle()
+                .request_typed::<ConfigRequirementsReadResponse>(
+                    ClientRequest::ConfigRequirementsRead {
+                        request_id: RequestId::String("tui-daemon-requirements".to_string()),
+                        params: None,
+                    },
+                )
+                .await
+            {
+                Ok(response) => {
+                    if let Some(required) =
+                        response.requirements.and_then(|r| r.feature_requirements)
+                    {
+                        requested.retain(|name, _| !required.contains_key(name));
+                    }
+                }
+                Err(err) if is_method_not_found(&err) => {}
+                Err(_) => {
+                    return Err("could not check daemon configuration requirements".to_string());
                 }
             }
-            Err(err) if is_method_not_found(&err) => {}
-            Err(_) => return Err("could not check daemon configuration requirements".to_string()),
         }
-        if requested.is_empty() {
+        if requested.is_empty() && !check_workflows {
             let _ = client.shutdown().await;
-            return Ok(());
+            return Ok(None);
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         crate::experimental_features::fetch(
@@ -213,6 +219,18 @@ pub(super) async fn compatibility_warning(
         let result = rx.await;
         let _ = client.shutdown().await;
         let features = result.map_err(|_| "daemon feature check was interrupted".to_string())??;
+        // A disabled feature is still a known protocol. Respect that setting
+        // and the usual explicit override checks instead of bypassing it.
+        if check_workflows
+            && !features
+                .iter()
+                .any(|feature| feature.name == Feature::Workflows.key())
+        {
+            return Ok(Some(
+                "Using the built-in App Server because the shared server lacks workflow/list."
+                    .to_string(),
+            ));
+        }
         requested.retain(|name, enabled| {
             match features.iter().find(|feature| feature.name == *name) {
                 Some(feature) => {
@@ -228,11 +246,11 @@ pub(super) async fn compatibility_warning(
             restart_features = Some(requested);
             return Err(reason);
         }
-        Ok::<(), String>(())
+        Ok::<Option<String>, String>(None)
     }
     .await;
     match check {
-        Ok(()) => Ok(None),
+        Ok(warning) => Ok(warning),
         Err(reason) if *allow_embedded_fallback && restart_features.is_none() => Ok(Some(format!(
             "Running without the shared background server: {reason}."
         ))),

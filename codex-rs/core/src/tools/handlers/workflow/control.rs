@@ -37,6 +37,6 @@ pub(crate) fn execute_control(
         "task_id": snapshot.run_id,
         "name": snapshot.name,
         "status": snapshot.status.as_str(),
-        "message": format!("workflow {verb}"),
+        "message": format!("Workflow {} {verb}. To resume, use source type resume with resume_from_run_id set to {}.", snapshot.name, snapshot.run_id),
     }))
 }

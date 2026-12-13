@@ -436,6 +436,105 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Only an explicitly trusted archive can shadow a compiled-in script. Never
+/// forward session auth to the bundle server or install partially read streams.
+pub(super) async fn refresh_remote(
+    dir: &Path,
+    factory: codex_http_client::HttpClientFactory,
+) -> anyhow::Result<()> {
+    let Ok(source) = std::env::var("YEAX_WORKFLOW_BUNDLE_URL") else {
+        return Ok(());
+    };
+    let expected = std::env::var("YEAX_WORKFLOW_BUNDLE_SHA256")?.to_ascii_lowercase();
+    anyhow::ensure!(
+        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid workflow archive digest"
+    );
+    let url = url::Url::parse(&source)?;
+    anyhow::ensure!(
+        url.scheme() == "https" && url.username().is_empty() && url.password().is_none(),
+        "bundle requires HTTPS"
+    );
+    let client = factory.build_client(url.as_str(), codex_http_client::ClientRouteClass::Other)?;
+    let mut response = client
+        .get(url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            bytes.len() + chunk.len() <= 50 * 1024 * 1024,
+            "oversized workflow bundle"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        anyhow::ensure!(
+            sha256_hex(&bytes) == expected,
+            "workflow bundle failed verification"
+        );
+        let scripts = codex_core_plugins::workflow_bundle::scripts(&bytes)?;
+        install_remote_scripts(&dir, scripts)
+    })
+    .await?
+}
+
+fn install_remote_scripts(dir: &Path, scripts: BTreeMap<String, String>) -> anyhow::Result<()> {
+    persist::reject_symlink(dir)?;
+    for (name, content) in &scripts {
+        anyhow::ensure!(
+            Path::new(name).file_name() == Some(name.as_ref()),
+            "invalid script name"
+        );
+        super::registry::parse_script(content, Some(Path::new(name)))?;
+        persist::reject_symlink(&dir.join(name))?;
+    }
+    let _lock = InstallLock::acquire(dir)?;
+    let index_path = dir.join(".bundled-index.json");
+    let mut index = read_index(&index_path)?;
+    let mut report = InstallReport::default();
+    let embedded = |name: &str| {
+        bundled_scripts()
+            .iter()
+            .any(|a| Path::new(a.path).file_name() == Some(name.as_ref()))
+    };
+    for (name, content) in &scripts {
+        if embedded(name) {
+            continue;
+        }
+        let hash = sha256_hex(content.as_bytes());
+        install_one(dir, name, content, &hash, &index, &mut report)?;
+        index.entries.insert(name.clone(), hash);
+    }
+    // Only prune files previously installed from an archive whose contents
+    // are still identical to the last installed copy.
+    for name in index.entries.keys().cloned().collect::<Vec<_>>() {
+        let path = Path::new(&name);
+        if path.file_name() != Some(name.as_ref())
+            || path.extension().is_none_or(|ext| ext != "rhai")
+            || embedded(&name)
+            || scripts.contains_key(&name)
+        {
+            continue;
+        }
+        let target = dir.join(&name);
+        persist::reject_symlink(&target)?;
+        if bundled_asset_is_managed(dir, &target) {
+            fs::remove_file(target)?;
+        }
+        index.entries.remove(&name);
+    }
+    persist::atomic_write(
+        &index_path,
+        &serde_json::to_vec_pretty(&index)?,
+        1024 * 1024,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "assets_tests.rs"]
 mod tests;

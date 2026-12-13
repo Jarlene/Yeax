@@ -656,6 +656,7 @@ pub(super) async fn run_main_inner(
         &config,
         &cli_kv_overrides,
         managed_daemon,
+        implicit_connection,
     )
     .await?;
     if compatibility_warning.is_some() {

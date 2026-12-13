@@ -40,6 +40,7 @@ pub mod store;
 mod test_support;
 pub mod toggles;
 mod tool_suggest_metadata;
+pub mod workflow_bundle;
 
 pub(crate) use git_policy::PluginGitMode;
 pub(crate) use git_policy::configure_trusted_git_repository;

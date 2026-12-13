@@ -49,12 +49,24 @@ impl WorkflowRequestProcessor {
         &self,
         params: codex_app_server_protocol::WorkflowStartParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let (_, manager) = self.resolve(&params.thread_id).await?;
+        let (thread, manager) = self.resolve(&params.thread_id).await?;
         let run = manager
-            .start_named(params.name, params.agent_budget, params.effort, params.args)
+            .start_named_with_efforts(
+                params.name,
+                params.agent_budget,
+                params.effort,
+                params.args,
+                &thread
+                    .selected_model_info()
+                    .await
+                    .supported_reasoning_levels,
+            )
             .await
             .map(to_dto)
             .map_err(|error| map_control_error(&error, WorkflowEndpoint::List))?;
+        // A slash command can launch a workflow before the first user turn.
+        // Keep its parent thread resumable even if the workflow is paused.
+        thread.ensure_rollout_materialized().await;
         Ok(Some(ClientResponsePayload::WorkflowStart(
             WorkflowControlResponse { run },
         )))
@@ -77,11 +89,22 @@ impl WorkflowRequestProcessor {
             .into_iter()
             .map(crate::bespoke_event_handling::workflow_notification)
             .collect();
-        let names = manager
-            .workflow_names()
-            .map_err(|error| map_control_error(&error, WorkflowEndpoint::List))?;
+        let catalog: Vec<_> = manager
+            .workflow_catalog()
+            .map_err(|error| map_control_error(&error, WorkflowEndpoint::List))?
+            .into_iter()
+            .map(|item| codex_app_server_protocol::WorkflowCatalogEntry {
+                name: item.name,
+                description: item.description,
+                when_to_use: item.when_to_use,
+                scope: item.scope.into(),
+                path: item.path,
+            })
+            .collect();
+        let names = catalog.iter().map(|entry| entry.name.clone()).collect();
         Ok(Some(
             WorkflowListResponse {
+                catalog,
                 runs,
                 snapshots,
                 names,

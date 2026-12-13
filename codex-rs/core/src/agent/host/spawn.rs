@@ -39,10 +39,14 @@ use std::sync::Arc;
 pub(crate) struct HostChildExtras {
     pub(crate) ownership: AgentRuntimeOwnership,
     pub(crate) outcome_reporter: Option<Arc<dyn AgentTurnOutcomeReporter>>,
+    pub(crate) progress: Option<crate::workflow::runtime::ChildProgress>,
     /// Run id; `Some` registers the child in the tree's workflow registry.
     pub(crate) workflow_run: Option<String>,
     /// A completed child of this workflow whose history will seed the next one.
-    pub(crate) resume_from: Option<codex_protocol::ThreadId>,
+    pub(crate) resume_from: Option<(
+        codex_protocol::ThreadId,
+        codex_protocol::protocol::ThreadHistoryMode,
+    )>,
 }
 
 impl Default for HostChildExtras {
@@ -50,6 +54,7 @@ impl Default for HostChildExtras {
         Self {
             ownership: AgentRuntimeOwnership::Controller,
             outcome_reporter: None,
+            progress: None,
             workflow_run: None,
             resume_from: None,
         }
@@ -59,7 +64,10 @@ impl Default for HostChildExtras {
 async fn prepare_spawn_inputs(
     parent: &CodexThread,
     request: ChildSpawnSettings,
-    resume_from: Option<codex_protocol::ThreadId>,
+    resume_from: Option<(
+        codex_protocol::ThreadId,
+        codex_protocol::protocol::ThreadHistoryMode,
+    )>,
 ) -> Result<(
     StartThreadOptions,
     PreparedChildInheritance,
@@ -80,13 +88,49 @@ async fn prepare_spawn_inputs(
     })?;
     let (initial_history, history_mode, dynamic_tools) = if options.fork_mode.is_some() {
         let mut history_source = source.clone();
-        if let Some(previous) = resume_from
+        if let Some((previous, _)) = resume_from
             && let codex_protocol::protocol::SessionSource::SubAgent(
                 codex_protocol::protocol::SubAgentSource::ThreadSpawn {
                     parent_thread_id, ..
                 },
             ) = &mut history_source
         {
+            // A persisted identity is an index, not authority to read another
+            // session. Verify both ownership and workflow path against the host.
+            let previous_source = match state.get_thread(previous).await {
+                Ok(thread) => thread.session_source.clone(),
+                Err(err)
+                    if matches!(
+                        err.details(),
+                        codex_protocol::error::CodexErrorDetails::ThreadNotFound(_)
+                    ) =>
+                {
+                    state
+                        .read_stored_thread(codex_thread_store::ReadThreadParams {
+                            thread_id: previous,
+                            include_archived: true,
+                            include_history: false,
+                        })
+                        .await?
+                        .source
+                }
+                Err(error) => return Err(error),
+            };
+            let scope = |origin: &codex_protocol::protocol::SessionSource| {
+                origin.get_agent_path().and_then(|path| {
+                    path.as_str()
+                        .rsplit_once('/')
+                        .map(|(parent, _)| parent.to_owned())
+                })
+            };
+            if previous_source.parent_thread_id() != Some(caller)
+                || scope(&source).is_none()
+                || scope(&previous_source) != scope(&source)
+            {
+                return Err(CodexErr::InvalidRequest(
+                    "workflow child does not belong to this run".into(),
+                ));
+            }
             *parent_thread_id = previous;
         }
         let (history, mode) = prepare_forked_history(
@@ -95,6 +139,7 @@ async fn prepare_spawn_inputs(
             &options,
             &config,
             MultiAgentVersion::V2,
+            resume_from.map(|(_, mode)| mode),
         )
         .await
         .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
@@ -139,7 +184,7 @@ async fn prepare_spawn_inputs(
         attachment_source: options
             .fork_mode
             .is_some()
-            .then_some(resume_from.unwrap_or(caller)),
+            .then_some(resume_from.map_or(caller, |(thread, _)| thread)),
     };
     Ok((thread_options, inheritance, client_metadata))
 }
@@ -191,6 +236,9 @@ async fn create_spawn_impl(
     }
     if let Some(accounting) = reservation.usage_accounting {
         options.thread_extension_init.insert(accounting);
+    }
+    if let Some(progress) = extras.progress {
+        options.thread_extension_init.insert(progress);
     }
     if let Some(reporter) = extras.outcome_reporter {
         options.thread_extension_init.insert(reporter);

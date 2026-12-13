@@ -76,6 +76,9 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
     for allow_embedded_fallback in [false, true] {
         for scenario in [
             "matching",
+            "implicit old workflow daemon",
+            "implicit workflow daemon",
+            "explicit old workflow daemon",
             "unreachable daemon",
             "conflicting client",
             "explicit enable",
@@ -94,7 +97,7 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
                         "features.shell_tool=true",
                         "features.zz_missing=false",
                     ],
-                    "unreachable daemon" => Vec::new(),
+                    "unreachable daemon" | "implicit old workflow daemon" | "implicit workflow daemon" | "explicit old workflow daemon" => Vec::new(),
                     "explicit enable" => vec!["features.api_key_model_discovery=true"],
                     "mixed flags" => vec![
                         "features.zz_overridden=true",
@@ -133,10 +136,15 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
                 },
                 allow_embedded_fallback,
             };
-            if cli_overrides.is_empty() {
+            if scenario == "unreachable daemon" {
                 drop(listener);
-                let result =
-                    daemon_startup::compatibility_warning(&target, &config, &cli_overrides).await;
+                let result = daemon_startup::compatibility_warning(
+                    &target,
+                    &config,
+                    &cli_overrides,
+                    scenario.starts_with("implicit"),
+                )
+                .await;
                 assert!(matches!(
                     (allow_embedded_fallback, result),
                     (true, Ok(Some(_))) | (false, Err(_))
@@ -176,6 +184,10 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
                         }
                         "experimentalFeature/list" => {
                             assert_eq!(request.params.unwrap()["threadId"], json!(null));
+                            let mut features = features.to_vec();
+                            if scenario == "implicit workflow daemon" {
+                                features.push(json!({"name":"workflows","stage":"stable","enabled":true,"defaultEnabled":true}));
+                            }
                             json!({"id": request.id, "result": {"data": features, "nextCursor": null}})
                         }
                         _ => panic!("unexpected request: {}", request.method),
@@ -186,10 +198,30 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
                         .unwrap();
                 }
             });
-            let result =
-                daemon_startup::compatibility_warning(&target, &config, &cli_overrides).await;
+            let result = daemon_startup::compatibility_warning(
+                &target,
+                &config,
+                &cli_overrides,
+                scenario.starts_with("implicit"),
+            )
+            .await;
             server.await?;
-            if matches!(scenario, "matching" | "managed" | "legacy managed") {
+            if scenario == "implicit old workflow daemon" {
+                assert!(
+                    result?
+                        .expect("embedded fallback")
+                        .contains("workflow/list")
+                );
+                continue;
+            }
+            if matches!(
+                scenario,
+                "matching"
+                    | "managed"
+                    | "legacy managed"
+                    | "explicit old workflow daemon"
+                    | "implicit workflow daemon"
+            ) {
                 assert_eq!(result?, None);
                 continue;
             }

@@ -30,6 +30,7 @@ const COMMAND_COLUMN_WIDTH: ColumnWidthConfig = ColumnWidthConfig::new(
 pub(crate) enum CommandItem {
     Builtin(SlashCommand),
     ServiceTier(ServiceTierCommand),
+    Workflow(codex_app_server_protocol::WorkflowCatalogEntry),
 }
 
 pub(crate) struct CommandPopup {
@@ -102,6 +103,17 @@ impl CommandPopup {
             side_conversation_active: flags.side_conversation_active,
             state: ScrollState::new(),
             daybreak_command_description: flags.daybreak_command_description,
+        }
+    }
+
+    pub(super) fn add_workflows(
+        &mut self,
+        entries: &[codex_app_server_protocol::WorkflowCatalogEntry],
+    ) {
+        for entry in entries {
+            if !self.commands.iter().any(|cmd| cmd.command() == entry.name) {
+                self.commands.push(CommandItem::Workflow(entry.clone()));
+            }
         }
     }
 
@@ -294,7 +306,7 @@ impl CommandPopup {
         self.side_conversation_active
             && match item {
                 CommandItem::Builtin(cmd) => !cmd.available_in_side_conversation(),
-                CommandItem::ServiceTier(_) => true,
+                CommandItem::ServiceTier(_) | CommandItem::Workflow(_) => true,
             }
     }
 }
@@ -304,6 +316,7 @@ impl CommandItem {
         match self {
             Self::Builtin(cmd) => cmd.command(),
             Self::ServiceTier(command) => &command.name,
+            Self::Workflow(entry) => &entry.name,
         }
     }
 
@@ -311,6 +324,7 @@ impl CommandItem {
         match self {
             Self::Builtin(cmd) => cmd.description(),
             Self::ServiceTier(command) => &command.description,
+            Self::Workflow(entry) => &entry.description,
         }
     }
 }
@@ -385,7 +399,7 @@ mod tests {
         let matches = popup.filtered_items();
         let has_init = matches.iter().any(|item| match item {
             CommandItem::Builtin(cmd) => cmd.command() == "init",
-            CommandItem::ServiceTier(_) => false,
+            CommandItem::ServiceTier(_) | CommandItem::Workflow(_) => false,
         });
         assert!(
             has_init,
@@ -406,6 +420,7 @@ mod tests {
             Some(CommandItem::ServiceTier(command)) => {
                 panic!("expected init command, got service tier {command:?}")
             }
+            Some(CommandItem::Workflow(_)) => panic!("unexpected workflow"),
             None => panic!("expected a selected command for exact match"),
         }
     }
@@ -420,6 +435,7 @@ mod tests {
             Some(CommandItem::ServiceTier(command)) => {
                 panic!("expected model command, got service tier {command:?}")
             }
+            Some(CommandItem::Workflow(_)) => panic!("unexpected workflow"),
             None => panic!("expected at least one match for '/mo'"),
         }
     }
@@ -513,6 +529,7 @@ mod tests {
             .map(|item| match item {
                 CommandItem::Builtin(cmd) => cmd.command().to_string(),
                 CommandItem::ServiceTier(command) => command.name,
+                CommandItem::Workflow(entry) => entry.name,
             })
             .collect();
         assert_eq!(
@@ -581,6 +598,7 @@ mod tests {
             .map(|item| match item {
                 CommandItem::Builtin(cmd) => cmd.command().to_string(),
                 CommandItem::ServiceTier(command) => command.name,
+                CommandItem::Workflow(entry) => entry.name,
             })
             .collect();
         assert!(
@@ -656,6 +674,7 @@ mod tests {
             .map(|item| match item {
                 CommandItem::Builtin(cmd) => cmd.command().to_string(),
                 CommandItem::ServiceTier(command) => command.name,
+                CommandItem::Workflow(entry) => entry.name,
             })
             .collect();
         assert!(
@@ -703,6 +722,7 @@ mod tests {
             .map(|item| match item {
                 CommandItem::Builtin(cmd) => cmd.command().to_string(),
                 CommandItem::ServiceTier(command) => command.name,
+                CommandItem::Workflow(entry) => entry.name,
             })
             .collect();
 

@@ -124,14 +124,14 @@ fn parses_start_flags_plain_text_and_json_arguments() {
         parse_workflow_command("hello-workflow --bogus"),
         Err(WorkflowCommandError::UnknownFlag("--bogus".to_string()))
     );
-    assert!(matches!(
-        parse_workflow_command("hello-workflow {not json}"),
-        Err(WorkflowCommandError::InvalidArgsJson(_))
-    ));
-    assert!(matches!(
-        parse_workflow_command("hello-workflow [1, 2]"),
-        Err(WorkflowCommandError::InvalidArgsJson(_))
-    ));
+    for input in ["{not json}", "[1, 2]", "[P0] review"] {
+        let Ok(WorkflowCommand::Start(args)) =
+            parse_workflow_command(&format!("hello-workflow {input}"))
+        else {
+            panic!("expected start");
+        };
+        assert_eq!(args.args_text.as_deref(), Some(input));
+    }
 }
 
 #[test]
@@ -248,6 +248,30 @@ fn omitted_run_id_uses_the_single_active_run_or_fails() {
 }
 
 #[test]
+fn workflow_missing_method_reports_the_incompatible_server_without_the_variant_list() {
+    for (code, message) in [
+        (
+            -32600,
+            "Invalid request: unknown variant `workflow/list`, expected one of `initialize`, `thread/start`",
+        ),
+        (-32601, "Method not found"),
+    ] {
+        let error = TypedRequestError::Server {
+            method: "workflow/list".to_string(),
+            source: JSONRPCErrorError {
+                code,
+                message: message.to_string(),
+                data: None,
+            },
+        };
+        let lines = render_request_error(&error).join(" ");
+        assert!(lines.contains("workflow/list"));
+        assert!(lines.contains("--no-daemon"));
+        assert!(!lines.contains("initialize"));
+    }
+}
+
+#[test]
 fn renders_stable_server_error_codes_and_details() {
     let error = TypedRequestError::Server {
         method: "workflow/pause".to_string(),
@@ -332,23 +356,39 @@ fn workflow_resume_forwards_the_higher_budget() {
 #[test]
 fn workflow_completions_cover_catalog_and_remaining_flags() {
     let list = codex_app_server_protocol::WorkflowListResponse {
+        catalog: vec![],
         runs: vec![],
         snapshots: vec![],
         names: vec!["deep-research".into()],
     };
     assert_eq!(
-        super::completions("/workflow de", &list),
+        super::completions("/workflow de", &list, &["high".into()]),
         vec!["/workflow deep-research "]
     );
     assert_eq!(
-        super::completions("/workflow deep-research --effort=high ", &list),
+        super::completions(
+            "/workflow deep-research --effort=high ",
+            &list,
+            &["high".into()]
+        ),
         vec!["/workflow deep-research --effort=high --agent-budget "]
     );
     assert_eq!(
-        super::completions("/workflow deep-research --effort h", &list),
+        super::completions(
+            "/workflow deep-research --effort h",
+            &list,
+            &["high".into()]
+        ),
         vec!["/workflow deep-research --effort high "]
     );
-    assert!(super::completions("/workflow deep-research some prompt ", &list).is_empty());
+    assert!(
+        super::completions(
+            "/workflow deep-research some prompt ",
+            &list,
+            &["high".into()]
+        )
+        .is_empty()
+    );
 }
 
 #[test]

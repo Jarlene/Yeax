@@ -47,27 +47,16 @@ fn create_request_user_input_sse_response(call_id: &str) -> anyhow::Result<Strin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_user_input_round_trip() -> Result<()> {
-    request_user_input_round_trip_for_mode(
-        ModeKind::Plan,
-        /*enable_default_mode_feature*/ false,
-        /*expected_is_blocking*/ true,
-    )
-    .await
+    request_user_input_round_trip_for_mode(ModeKind::Plan, /*expected_is_blocking*/ true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_user_input_default_mode_forwards_non_blocking() -> Result<()> {
-    request_user_input_round_trip_for_mode(
-        ModeKind::Default,
-        /*enable_default_mode_feature*/ true,
-        /*expected_is_blocking*/ false,
-    )
-    .await
+    request_user_input_round_trip_for_mode(ModeKind::Default, /*expected_is_blocking*/ false).await
 }
 
 async fn request_user_input_round_trip_for_mode(
     mode: ModeKind,
-    enable_default_mode_feature: bool,
     expected_is_blocking: bool,
 ) -> Result<()> {
     let codex_home = tempfile::TempDir::new()?;
@@ -88,12 +77,6 @@ async fn request_user_input_round_trip_for_mode(
     let ThreadStartResponse { thread, .. } = mcp
         .start_thread(ThreadStartParams {
             model: Some("mock-model".to_string()),
-            config: enable_default_mode_feature.then(|| {
-                std::collections::HashMap::from([(
-                    "features.default_mode_request_user_input".to_string(),
-                    json!(true),
-                )])
-            }),
             ..Default::default()
         })
         .await?;

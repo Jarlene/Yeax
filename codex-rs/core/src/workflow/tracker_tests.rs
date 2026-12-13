@@ -77,6 +77,9 @@ fn budget_limited_requires_a_higher_budget_to_resume() {
 fn interrupted_cannot_resume() {
     let mut tracker = tracker();
     tracker.mark_interrupted().expect("interrupt");
+    assert!(tracker.status().is_reportable_completion());
+    assert!(tracker.stop().is_err());
+    assert_eq!(tracker.status(), RunStatus::Interrupted);
     assert!(!RunStatus::Interrupted.can_resume());
     assert!(matches!(
         tracker.resume(Some(8)).expect_err("reject"),
@@ -192,7 +195,7 @@ fn finished_agent_rows_are_trimmed_before_running_ones() {
     assert_eq!(snapshot.agents.len(), MAX_AGENT_ROWS);
     assert_eq!(
         snapshot.agents.last().map(|row| row.agent_id.as_str()),
-        Some("t68")
+        Some(format!("t{}", MAX_AGENT_ROWS + 4).as_str())
     );
 }
 
@@ -215,4 +218,34 @@ fn terminal_reports_include_result_summary() {
     let snapshot = tracker.snapshot();
     assert_eq!(snapshot.status, RunStatus::Complete);
     assert_eq!(snapshot.result_summary.as_deref(), Some("all good"));
+}
+
+#[test]
+fn restored_pause_preserves_timing_history_and_allows_raising_budget() {
+    let mut run = Tracker::new("probe", "probe", "", vec![], Some(2), true, 0);
+    run.pause(PauseReason::User, "hold").unwrap();
+    let before = run.snapshot();
+    let mut restored = Tracker::new("probe", "probe", "", vec![], None, true, 0);
+    restored.restore(super::super::store::RunState::from_snapshot(
+        &before, 10_000,
+    ));
+    let after = restored.snapshot();
+    assert_eq!(after.history, before.history);
+    assert_eq!(after.elapsed_ms, before.elapsed_ms);
+    assert_eq!(after.pause_message, before.pause_message);
+    restored.resume(Some(8)).unwrap();
+    assert_eq!(restored.snapshot().budget.total, Some(8));
+}
+
+#[test]
+fn agent_progress_preserves_usage_across_activity_changes() {
+    let mut run = Tracker::new("probe", "probe", "", vec![], Some(2), true, 0);
+    run.agent_started("a", "label", None, 0);
+    run.set_agent_progress("a", None, 10, Some(8), Some(100));
+    run.set_agent_progress("a", Some("running".into()), 0, None, None);
+    let agent = run.snapshot().agents.remove(0);
+    assert_eq!(agent.tokens_used, 10);
+    assert_eq!(agent.context_tokens, Some(8));
+    assert_eq!(agent.context_window, Some(100));
+    assert_eq!(agent.activity.as_deref(), Some("running"));
 }

@@ -39,8 +39,11 @@ impl AgentSpawner for FakeSpawner {
         Box::pin(async move { result })
     }
 
-    fn git_diff_since(&self, commit: &str) -> Result<String, HostError> {
-        Ok(format!("diff:{commit}"))
+    fn git_diff_since<'a>(
+        &'a self,
+        commit: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(format!("diff:{commit}")) })
     }
 }
 
@@ -162,7 +165,7 @@ async fn scratch_files_round_trip_inside_the_run() {
         reply: tx,
     });
     let path = rx.await.expect("reply").expect("write");
-    assert!(path.ends_with("report.md"));
+    assert_eq!(path, "scratch/report.md");
 
     let (tx, rx) = oneshot::channel();
     service.dispatch(WorkflowHostRequest::ReadScratchFile {
@@ -338,4 +341,88 @@ async fn unsupported_agent_opts_fail_before_spawning_with_the_field_name() {
         rx.await.expect("reply"),
         Err(HostError::Cancelled)
     ));
+}
+
+#[tokio::test]
+async fn reservation_requires_a_durable_checkpoint_and_rolls_back_on_error() {
+    let (_temp, service, tracker, store) = harness(Err(HostError::Cancelled));
+    let state = store.run_layout("wf_1").unwrap().state_path();
+    std::fs::create_dir(&state).unwrap();
+    assert!(service.reserve_calls(2).is_err());
+    assert_eq!(lock(&tracker).snapshot().budget.reserved, 0);
+    assert_eq!(*lock(&service.admitted_agent_calls), 0);
+    std::fs::remove_dir(&state).unwrap();
+    service.reserve_calls(2).unwrap();
+    assert_eq!(store.read_state("wf_1").unwrap().unwrap().agents_used, 2);
+}
+
+#[tokio::test]
+async fn replay_does_not_duplicate_history() {
+    let (_temp, service, tracker, _) = harness(Err(HostError::Cancelled));
+    service.dispatch(WorkflowHostRequest::Log {
+        message: "old".into(),
+        replayed: true,
+    });
+    service.dispatch(WorkflowHostRequest::Telemetry {
+        name: "old".into(),
+        fields: json!({}),
+        replayed: true,
+    });
+    assert!(lock(&tracker).snapshot().history.is_empty());
+}
+
+#[test]
+fn workflow_capability_aliases_normalize_before_tool_selection() {
+    for (canonical, aliases) in [
+        (
+            "read-only",
+            &["readonly", "readOnly", "read_only", "ReadOnly"][..],
+        ),
+        (
+            "read-write",
+            &["readwrite", "readWrite", "read_write", "ReadWrite"],
+        ),
+        ("execute", &["Execute", "EXECUTE"]),
+        ("all", &["All", "ALL"]),
+    ] {
+        assert_eq!(canonical_capability_mode(canonical), Some(canonical));
+        for alias in aliases {
+            assert_eq!(canonical_capability_mode(alias), Some(canonical));
+        }
+    }
+    assert_eq!(canonical_capability_mode("unknown"), None);
+}
+
+#[test]
+fn workflow_diff_marks_truncation_at_utf8_boundary() {
+    let prefix = "x".repeat(256 * 1024 - 1);
+    let exact = format!("{prefix}y");
+    assert_eq!(diff_text(exact.as_bytes()), exact);
+    assert_eq!(
+        diff_text(format!("{prefix}字").as_bytes()),
+        format!("{prefix}\n… [diff truncated]")
+    );
+}
+
+#[test]
+fn workflow_capability_intersection_never_widens_either_source() {
+    for (a, b, expected) in [
+        (None, None, None),
+        (Some("readOnly"), None, Some("read-only")),
+        (Some("execute"), Some("all"), Some("execute")),
+        (Some("all"), Some("read-write"), Some("read-write")),
+        (Some("read-only"), Some("all"), Some("read-only")),
+        (Some("execute"), Some("read-write"), Some("read-only")),
+        (Some("execute"), Some("read-only"), Some("read-only")),
+        (Some("read-write"), Some("read-only"), Some("read-only")),
+        (Some("read-write"), Some("read_write"), Some("read-write")),
+        (Some("execute"), Some("execute"), Some("execute")),
+    ] {
+        for (requested, ceiling) in [(a, b), (b, a)] {
+            let mode = intersect_capability_modes(requested, ceiling).unwrap();
+            assert_eq!(mode.as_deref(), expected);
+        }
+    }
+    assert!(intersect_capability_modes(Some("unknown"), Some("all")).is_err());
+    assert!(intersect_capability_modes(None, Some("unknown")).is_err());
 }

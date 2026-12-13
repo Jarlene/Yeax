@@ -671,6 +671,7 @@ pub(crate) struct ChatComposer {
     service_tier_commands: Vec<ServiceTierCommand>,
     mentions_v2_enabled: bool,
     goal_command_enabled: bool,
+    workflow_catalog: Vec<codex_app_server_protocol::WorkflowCatalogEntry>,
     workflow_command_enabled: bool,
     voice_command_enabled: bool,
     worktrees_enabled: bool,
@@ -857,6 +858,7 @@ impl ChatComposer {
             service_tier_commands: Vec::new(),
             mentions_v2_enabled: false,
             goal_command_enabled: false,
+            workflow_catalog: Vec::new(),
             workflow_command_enabled: false,
             voice_command_enabled: false,
             worktrees_enabled: false,
@@ -1070,6 +1072,19 @@ impl ChatComposer {
 
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
         self.update_slash_command_catalog(|composer| composer.goal_command_enabled = enabled);
+    }
+
+    pub(super) fn set_workflow_catalog(
+        &mut self,
+        catalog: &[codex_app_server_protocol::WorkflowCatalogEntry],
+    ) {
+        if self.workflow_catalog == catalog {
+            return;
+        }
+        if matches!(self.popups.active, ActivePopup::Command(_)) {
+            self.popups.active = ActivePopup::None;
+        }
+        self.update_slash_command_catalog(|composer| composer.workflow_catalog = catalog.to_vec());
     }
 
     pub fn set_workflow_command_enabled(&mut self, enabled: bool) {
@@ -3295,6 +3310,17 @@ impl ChatComposer {
         if let Some(result) = self.handle_parent_owned_submission() {
             return result;
         }
+        // Normalize saved workflow aliases before both immediate and queued dispatch.
+        if self.workflow_command_enabled
+            && !self.side_conversation_active
+            && self.slash_commands_enabled()
+            && !self.draft.is_bash_mode
+            && let Some((name, _, _)) = parse_slash_name(self.draft.textarea.text())
+            && self.slash_input().command(name).is_none()
+            && self.workflow_catalog.iter().any(|entry| entry.name == name)
+        {
+            self.draft.textarea.replace_range(1..1, "workflow ");
+        }
         if should_queue {
             if let Some(pasted) = self.draft.paste_burst.flush_before_modified_input() {
                 self.apply_paste(pasted);
@@ -4170,13 +4196,27 @@ impl ChatComposer {
         let cursor = self.draft.textarea.cursor();
         let caret_on_first_line = cursor <= first_line_end;
 
-        let is_editing_slash_command_name = caret_on_first_line
+        let mut is_editing_slash_command_name = caret_on_first_line
             && self
                 .slash_input()
                 .is_editing_command_name(first_line, cursor);
         let command_filter_text = caret_on_first_line
             .then(|| slash_input::command_popup_filter_text(first_line, cursor))
             .flatten();
+
+        if self.workflow_command_enabled
+            && self.slash_commands_enabled()
+            && !self.draft.is_bash_mode
+            && let Some(name) = command_filter_text
+                .as_deref()
+                .and_then(|text| text.strip_prefix('/'))
+            && self
+                .workflow_catalog
+                .iter()
+                .any(|entry| entry.name.starts_with(name))
+        {
+            is_editing_slash_command_name = true;
+        }
 
         // If the cursor is currently positioned within an `@token`, prefer the
         // file-search popup over the slash popup so users can insert a file path
@@ -4201,7 +4241,10 @@ impl ChatComposer {
                 if is_editing_slash_command_name
                     && let Some(command_filter_text) = command_filter_text.as_deref()
                 {
-                    let command_popup = self.slash_input().command_popup(command_filter_text);
+                    let mut command_popup = self.slash_input().command_popup(command_filter_text);
+                    if self.workflow_command_enabled {
+                        command_popup.add_workflows(&self.workflow_catalog);
+                    }
                     self.popups.active = ActivePopup::Command(command_popup);
                 }
             }
@@ -9494,9 +9537,42 @@ mod tests {
                     Some(CommandItem::ServiceTier(command)) => {
                         panic!("expected {expected} command, got service tier {command:?}")
                     }
+                    Some(CommandItem::Workflow(_)) => panic!("unexpected workflow"),
                     None => panic!("no selected command for '{input}'"),
                 },
                 _ => panic!("slash popup not active after typing '{input}'"),
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_alias_preserves_arguments_and_defers_to_builtins() {
+        for (input, expected) in [
+            ("/my-audit [P0] review", "my-audit [P0] review"),
+            ("/my-audit", "my-audit"),
+            ("/model", ""),
+        ] {
+            let (mut composer, _rx) = new_test_composer();
+            composer.set_workflow_command_enabled(true);
+            let entries =
+                ["my-audit", "model"].map(|name| codex_app_server_protocol::WorkflowCatalogEntry {
+                    name: name.into(),
+                    description: "Test".into(),
+                    when_to_use: None,
+                    scope: "user".into(),
+                    path: None,
+                });
+            composer.set_workflow_catalog(&entries);
+            type_chars_humanlike(&mut composer, &input.chars().collect::<Vec<_>>());
+            let (result, _) =
+                composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            if expected.is_empty() {
+                assert_eq!(result, InputResult::Command(SlashCommand::Model));
+            } else {
+                assert_eq!(
+                    result,
+                    InputResult::CommandWithArgs(SlashCommand::Workflow, expected.into(), vec![])
+                );
             }
         }
     }

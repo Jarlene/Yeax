@@ -384,3 +384,13 @@ fn named_launch_rejects_invalid_options() {
         assert!(named_args(Some(input), None, None).is_err());
     }
 }
+
+#[test]
+fn named_launch_resolves_model_specific_effort() {
+    let presets = [codex_protocol::openai_models::ReasoningEffortPreset {
+        effort: "extra-deep".parse().unwrap(),
+        description: "provider effort".into(),
+    }];
+    let parsed = parse_named_args(None, None, Some("Extra-Deep".into()), &presets).unwrap();
+    assert_eq!(parsed.effort.as_deref(), Some("extra-deep"));
+}

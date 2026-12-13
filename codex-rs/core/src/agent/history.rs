@@ -195,6 +195,7 @@ pub(super) async fn prepare_forked_history(
     options: &SpawnAgentOptions,
     config: &Config,
     multi_agent_version: MultiAgentVersion,
+    stored_workflow_mode: Option<ThreadHistoryMode>,
 ) -> CodexResult<(InitialHistory, Option<ThreadHistoryMode>)> {
     if options.fork_parent_spawn_call_id.is_none() {
         return Err(CodexErr::Fatal(
@@ -216,7 +217,19 @@ pub(super) async fn prepare_forked_history(
     };
 
     let parent_thread_id = *parent_thread_id;
-    let parent_thread = state.get_thread(parent_thread_id).await?;
+    let parent_thread = match state.get_thread(parent_thread_id).await {
+        Ok(parent) => Some(parent),
+        Err(err)
+            if stored_workflow_mode.is_some()
+                && matches!(
+                    err.details(),
+                    codex_protocol::error::CodexErrorDetails::ThreadNotFound(_)
+                ) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let (subagent_developer_instructions, parent_developer_instructions) = match (
         multi_agent_version,
         config
@@ -227,15 +240,15 @@ pub(super) async fn prepare_forked_history(
         (MultiAgentVersion::V2, override_instructions)
             if override_instructions.is_some() || session_source.get_agent_role().is_some() =>
         {
-            let parent_developer_instructions = match parent_thread
-                .session
-                .new_default_turn()
-                .await
-                .developer_instructions
-                .clone()
-            {
-                Some(instructions) if !instructions.is_empty() => Some(instructions),
-                Some(_) | None => None,
+            let parent_developer_instructions = match &parent_thread {
+                Some(parent) => parent
+                    .session
+                    .new_default_turn()
+                    .await
+                    .developer_instructions
+                    .clone()
+                    .filter(|s| !s.is_empty()),
+                None => None,
             };
             (
                 Some(config.developer_instructions.clone().unwrap_or_default()),
@@ -246,11 +259,14 @@ pub(super) async fn prepare_forked_history(
             (None, None)
         }
     };
-    let parent_history_mode = parent_thread.config_snapshot().await.history_mode;
-    // `record_conversation_items` only queues persistence writes asynchronously.
-    // Flush before snapshotting store history for a fork.
-    parent_thread.ensure_rollout_materialized().await;
-    parent_thread.flush_rollout().await?;
+    let parent_history_mode = if let Some(parent) = &parent_thread {
+        // Flush asynchronous writes before snapshotting a live source.
+        parent.ensure_rollout_materialized().await;
+        parent.flush_rollout().await?;
+        parent.config_snapshot().await.history_mode
+    } else {
+        stored_workflow_mode.ok_or(CodexErr::ThreadNotFound(parent_thread_id))?
+    };
 
     let destination_history_mode = matches!(parent_history_mode, ThreadHistoryMode::Paginated)
         .then_some(ThreadHistoryMode::Paginated);
@@ -261,7 +277,11 @@ pub(super) async fn prepare_forked_history(
 
     let multi_agent_v2_usage_hint_texts_to_filter: Vec<String> =
         if multi_agent_version == MultiAgentVersion::V2 {
-            let parent_config = parent_thread.session.get_config().await;
+            let parent_config = match &parent_thread {
+                Some(parent) => Some(parent.session.get_config().await),
+                None => None,
+            };
+            let parent_config = parent_config.as_deref().unwrap_or(config);
             let parent_usage_hints = resolve_usage_hints(
                 &parent_config.multi_agent_v2,
                 ResolvedModelMessages::bundled().multi_agent(),
@@ -472,6 +492,7 @@ pub(super) async fn prepare_forked_history(
         && preserve_context_baselines
         && !replaced_parent_developer_instructions
         && !subagent_developer_instructions.is_empty()
+        && let Some(parent_thread) = &parent_thread
         && parent_thread
             .session
             .reference_context_item()

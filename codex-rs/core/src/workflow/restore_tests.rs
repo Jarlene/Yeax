@@ -49,6 +49,9 @@ fn restores_terminal_and_paused_runs_and_cancels_orphan_agents() {
                 workflow_phase: Some("Plan".into()),
                 started_at_ms: 11,
                 finished_at_ms: None,
+                activity: None,
+                context_tokens: None,
+                context_window: None,
                 tokens_used: 10,
             });
         }

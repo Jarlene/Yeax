@@ -73,11 +73,26 @@ fn workflow_control_requests_all_carry_thread_id() {
 #[test]
 fn workflow_responses_round_trip() {
     let list = WorkflowListResponse {
+        catalog: vec![WorkflowCatalogEntry {
+            name: "test".into(),
+            description: "Test entry".into(),
+            scope: "user".into(),
+            when_to_use: Some("review".into()),
+            path: Some("test.rhai".into()),
+        }],
         names: vec![],
         snapshots: vec![],
         runs: vec![summary()],
     };
     let value = serde_json::to_value(&list).expect("serialize list");
+    let mut legacy = value.clone();
+    legacy.as_object_mut().unwrap().remove("catalog");
+    assert!(
+        serde_json::from_value::<WorkflowListResponse>(legacy)
+            .unwrap()
+            .catalog
+            .is_empty()
+    );
     let restored: WorkflowListResponse = serde_json::from_value(value).expect("deserialize");
     assert_eq!(restored, list);
 
@@ -191,6 +206,9 @@ fn workflow_updated_notification_round_trips() {
             phase: None,
             model: None,
             state: "completed".to_string(),
+            activity: Some("Thinking".to_string()),
+            context_tokens: Some(321),
+            context_window: Some(4096),
             tokens_used: 12,
             duration_ms: 9,
         }],

@@ -13,7 +13,7 @@ pub(crate) const MAX_SCHEMA_ATTEMPTS: u8 = 2;
 /// Maximum serialized schema size accepted from a script.
 pub(crate) const MAX_SCHEMA_BYTES: usize = 256 * 1024;
 /// Maximum agent output scanned for a JSON candidate.
-pub(crate) const MAX_OUTPUT_BYTES: usize = 1_048_576;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) const OUTPUT_CONTRACT_OPEN: &str = "<output-contract>";
 pub(crate) const OUTPUT_CONTRACT_CLOSE: &str = "</output-contract>";
@@ -128,35 +128,20 @@ impl SchemaContract {
     }
 }
 
-/// Extract the first fenced JSON block, otherwise the first balanced JSON
-/// object or array in the text.
+/// Prefer the final JSON answer over earlier examples, then try the full
+/// response (including scalar JSON) before looking for embedded objects.
 pub(crate) fn extract_json_candidate(text: &str) -> Option<String> {
-    if let Some(fenced) = fenced_json(text) {
-        return Some(fenced);
+    let text = text.trim();
+    if let Some((_, tail)) = text.rsplit_once("```json")
+        && let Some((body, _)) = tail.split_once("```")
+        && serde_json::from_str::<Value>(body.trim()).is_ok()
+    {
+        return Some(body.trim().to_owned());
+    }
+    if serde_json::from_str::<Value>(text).is_ok() {
+        return Some(text.to_owned());
     }
     balanced_json(text)
-}
-
-fn fenced_json(text: &str) -> Option<String> {
-    let mut rest = text;
-    while let Some(start) = rest.find("```") {
-        let after = &rest[start + 3..];
-        let index = after.find('\n')?;
-        let language = &after[..index];
-        let body_start = &after[index + 1..];
-        let is_json = language.trim().eq_ignore_ascii_case("json")
-            || language.trim().eq_ignore_ascii_case("jsonc")
-            || language.trim().is_empty();
-        let end = body_start.find("```")?;
-        if is_json {
-            let candidate = body_start[..end].trim();
-            if serde_json::from_str::<Value>(candidate).is_ok() {
-                return Some(candidate.to_string());
-            }
-        }
-        rest = &body_start[end + 3..];
-    }
-    None
 }
 
 fn balanced_json(text: &str) -> Option<String> {

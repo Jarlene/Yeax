@@ -154,6 +154,9 @@ fn validate(
     match codex_workflow::validate_script_with_agent_budget(script, args, agent_budget) {
         Ok(report) => Ok(json!({
             "valid": true,
+            "run_id": "",
+            "task_id": "",
+            "message": format!("Validated {} ({} declared phases). Smoke check: {}. No run started.", report.name, report.phases, report.outcome_summary),
             "name": report.name,
             "phases": report.phases,
             "outcome_ok": report.outcome_ok,
@@ -262,7 +265,7 @@ impl ToolExecutor<ToolInvocation> for WorkflowHandler {
                         "task_id": run_id,
                         "name": snapshot.name,
                         "status": snapshot.status.as_str(),
-                        "message": "workflow resumed",
+                        "message": format!("Resumed {} in the background. Results arrive automatically. See /workflow runs for progress.", snapshot.name),
                     })
                 }
                 PreparedRequest::Launch {
@@ -279,7 +282,7 @@ impl ToolExecutor<ToolInvocation> for WorkflowHandler {
                         "task_id": outcome.task_id,
                         "name": outcome.display_name,
                         "script_path": outcome.script_path,
-                        "message": outcome.message,
+                        "message": format!("{}: {}. Results arrive automatically. See /workflow runs for progress.", outcome.message, outcome.display_name),
                     })
                 }
                 PreparedRequest::Control { action, run_id } => {

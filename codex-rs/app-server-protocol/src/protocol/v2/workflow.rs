@@ -22,6 +22,15 @@ pub struct WorkflowAgentInfo {
     pub phase: Option<String>,
     pub model: Option<String>,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_window: Option<u64>,
     pub tokens_used: u64,
     pub duration_ms: u64,
 }
@@ -85,7 +94,20 @@ pub struct WorkflowRunSummary {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub struct WorkflowCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub when_to_use: Option<String>,
+    pub scope: String,
+    pub path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct WorkflowListResponse {
+    #[serde(default)]
+    pub catalog: Vec<WorkflowCatalogEntry>,
     pub runs: Vec<WorkflowRunSummary>,
     #[schemars(schema_with = "workflow_snapshots_schema")]
     pub snapshots: Vec<WorkflowUpdatedNotification>,
@@ -93,6 +115,7 @@ pub struct WorkflowListResponse {
 }
 
 // Inline the item so the list schema does not redefine the top-level notification.
+#[cfg(test)]
 fn workflow_snapshots_schema(
     generator: &mut schemars::r#gen::SchemaGenerator,
 ) -> schemars::schema::Schema {

@@ -50,31 +50,80 @@ pub(crate) type SpawnFuture =
 pub(crate) trait AgentSpawner: Send + Sync {
     fn resolve_workflow(&self, name: &str) -> Result<String, HostError>;
     fn spawn_agent(&self, request: SpawnRequest) -> SpawnFuture;
-    fn git_diff_since(&self, commit: &str) -> Result<String, HostError>;
+    fn git_diff_since<'a>(
+        &'a self,
+        commit: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<String, HostError>>;
 }
 
-fn unsupported_agent_field(opts: &AgentOpts) -> Option<&'static str> {
-    opts.capability_mode
-        .as_deref()
-        .is_some_and(|mode| !matches!(mode, "read-only" | "read-write" | "execute" | "all"))
-        .then_some("capability_mode")
+// Keep Yeah's accepted aliases at the wire boundary. Tool selection and
+// sandbox policy must both receive the same canonical spelling.
+pub(crate) fn canonical_capability_mode(mode: &str) -> Option<&'static str> {
+    match mode {
+        "read-only" | "readonly" | "readOnly" | "read_only" | "ReadOnly" => Some("read-only"),
+        "read-write" | "readwrite" | "readWrite" | "read_write" | "ReadWrite" => Some("read-write"),
+        "execute" | "Execute" | "EXECUTE" => Some("execute"),
+        "all" | "All" | "ALL" => Some("all"),
+        _ => None,
+    }
+}
+
+/// Read-write and execute grant disjoint capabilities beyond read-only.
+/// An omitted mode imposes no extra restriction, but an invalid mode is an error.
+pub(crate) fn intersect_capability_modes(
+    requested: Option<&str>,
+    ceiling: Option<&str>,
+) -> Result<Option<String>, HostError> {
+    let parse = |mode: &str| {
+        canonical_capability_mode(mode)
+            .ok_or_else(|| HostError::Unsupported("capability_mode".into()))
+    };
+    let requested = requested.map(parse).transpose()?;
+    let ceiling = ceiling.map(parse).transpose()?;
+    let mode = match (requested, ceiling) {
+        (None, mode) | (mode, None) => mode,
+        (Some("all"), mode) | (mode, Some("all")) => mode,
+        (Some(a), Some(b)) if a == b => Some(a),
+        _ => Some("read-only"),
+    };
+    Ok(mode.map(str::to_owned))
+}
+
+fn diff_text(bytes: &[u8]) -> String {
+    const LIMIT: usize = 256 * 1024;
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if text.len() > LIMIT {
+        text.truncate(text.floor_char_boundary(LIMIT));
+        text.push_str("\n… [diff truncated]");
+    }
+    text
 }
 
 /// Default in-tree implementation for the non-agent host verbs.
-pub(crate) fn git_diff_since(cwd: &std::path::Path, commit: &str) -> Result<String, HostError> {
+pub(crate) async fn git_diff_since(
+    cwd: &std::path::Path,
+    commit: &str,
+) -> Result<String, HostError> {
     if commit.is_empty() || !commit.bytes().all(|c| c.is_ascii_alphanumeric()) {
         return Err(HostError::Failed(
             "git_diff_since expects a commit hash".to_string(),
         ));
     }
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .arg("diff")
-        .arg("--no-ext-diff")
-        .arg(commit)
-        .output()
-        .map_err(|error| HostError::Failed(format!("git diff: {error}")))?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new("git")
+            .kill_on_drop(true)
+            .arg("-C")
+            .arg(cwd)
+            .arg("diff")
+            .arg("--no-ext-diff")
+            .arg("--no-textconv")
+            .arg(commit)
+            .output(),
+    )
+    .await
+    .map_err(|_| HostError::Failed("git diff timed out after 20s".into()))?
+    .map_err(|error| HostError::Failed(format!("git diff: {error}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(HostError::Failed(format!(
@@ -82,7 +131,7 @@ pub(crate) fn git_diff_since(cwd: &std::path::Path, commit: &str) -> Result<Stri
             stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(256 * 1024)]).into_owned())
+    Ok(diff_text(&output.stdout))
 }
 
 pub(crate) struct WorkflowHostService {
@@ -135,11 +184,18 @@ impl WorkflowHostService {
             }
             WorkflowHostRequest::ReleaseAgentCalls { count, reply } => {
                 let mut admitted = lock(&self.admitted_agent_calls);
-                *admitted = admitted.saturating_sub(count);
-                lock(&self.tracker).release_agents(count);
-                let _ = reply.send(Ok(()));
+                let mut tracker = lock(&self.tracker);
+                let previous = tracker.clone();
+                tracker.release_agents(count);
+                let result = self.checkpoint(&tracker);
+                if result.is_err() {
+                    *tracker = previous;
+                } else {
+                    *admitted = admitted.saturating_sub(count);
+                }
+                let _ = reply.send(result);
             }
-            WorkflowHostRequest::SpawnAgent { opts, reply } => {
+            WorkflowHostRequest::SpawnAgent { mut opts, reply } => {
                 if self.cancel.is_cancelled() {
                     let _ = reply.send(Err(HostError::Cancelled));
                     return;
@@ -157,9 +213,12 @@ impl WorkflowHostService {
                     )));
                     return;
                 }
-                if let Some(field) = unsupported_agent_field(&opts) {
-                    let _ = reply.send(Err(HostError::Unsupported(field.to_string())));
-                    return;
+                if let Some(mode) = opts.capability_mode.as_deref() {
+                    let Some(canonical) = canonical_capability_mode(mode) else {
+                        let _ = reply.send(Err(HostError::Unsupported("capability_mode".into())));
+                        return;
+                    };
+                    opts.capability_mode = Some(canonical.into());
                 }
                 let spawner = Arc::clone(&self.spawner);
                 let slots = Arc::clone(&self.spawn_slots);
@@ -195,6 +254,9 @@ impl WorkflowHostService {
                 let result = self.spawner.resolve_workflow(&name);
                 let _ = reply.send(result);
             }
+            WorkflowHostRequest::Log { replayed: true, .. }
+            | WorkflowHostRequest::Telemetry { replayed: true, .. }
+            | WorkflowHostRequest::Phase { replayed: true, .. } => {}
             WorkflowHostRequest::Phase { title, .. } => {
                 if title.len() <= 256 {
                     let _ = lock(&self.tracker).set_phase(title);
@@ -204,7 +266,14 @@ impl WorkflowHostService {
                 let _ = lock(&self.tracker).push_event("log", message, None);
             }
             WorkflowHostRequest::Telemetry { name, fields, .. } => {
-                let _ = lock(&self.tracker).push_event("telemetry", name, Some(fields.to_string()));
+                let _ = lock(&self.tracker).push_event(
+                    "telemetry",
+                    name,
+                    Some(format!(
+                        "{} fields",
+                        fields.as_object().map_or(0, |f| f.len())
+                    )),
+                );
             }
             WorkflowHostRequest::BudgetQuery { reply } => {
                 let snapshot = lock(&self.tracker).snapshot();
@@ -229,7 +298,7 @@ impl WorkflowHostService {
                 let result = self
                     .store
                     .write_scratch(&self.run_id, &name, &content)
-                    .map(|path| path.display().to_string())
+                    .map(|_| format!("scratch/{name}"))
                     .map_err(|error| HostError::Failed(error.to_string()));
                 let _ = reply.send(result);
             }
@@ -241,10 +310,26 @@ impl WorkflowHostService {
                 let _ = reply.send(result);
             }
             WorkflowHostRequest::GitDiffSince { commit, reply } => {
-                let result = self.spawner.git_diff_since(&commit);
-                let _ = reply.send(result);
+                let spawner = Arc::clone(&self.spawner);
+                let cancel = self.cancel.clone();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        _ = cancel.cancelled() => Err(HostError::Cancelled),
+                        result = spawner.git_diff_since(&commit) => result,
+                    };
+                    let _ = reply.send(result);
+                });
             }
         }
+    }
+
+    fn checkpoint(&self, tracker: &Tracker) -> Result<(), HostError> {
+        let state = super::store::RunState::from_snapshot(&tracker.snapshot(), now_ms());
+        self.store
+            .write_state(&self.run_id, &state)
+            .map_err(|error| {
+                HostError::Failed(format!("could not persist workflow budget: {error}"))
+            })
     }
 
     /// Per-run logical agent-run cap: `MAX_AGENT_BUDGET * (retries + 1)`.
@@ -266,8 +351,18 @@ impl WorkflowHostService {
         {
             return Err(HostError::BudgetExceeded);
         }
+        if self.cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
+        let previous = tracker.clone();
+        tracker
+            .reserve_agents(count)
+            .map_err(|e| HostError::Failed(e.to_string()))?;
+        if let Err(error) = self.checkpoint(&tracker) {
+            *tracker = previous;
+            return Err(error);
+        }
         *admitted = requested;
-        let _ = tracker.reserve_agents(count);
         Ok(())
     }
 

@@ -29,12 +29,25 @@ impl WorkflowManager {
         self.paths.run_dir(id)?;
         let layout = self.store.run_layout(id)?;
         // Never follow a script path supplied by a manifest.
-        let args = serde_json::from_str(&read_trusted_source(&layout.args_path())?)?;
+        let (script, args, effort, builtin) = if let Some(digest) = &entry.launch_digest {
+            let launch = layout.frozen_launch(digest)?;
+            (launch.script, launch.args, launch.effort, launch.builtin)
+        } else {
+            // Previous manifests only have the human-readable projections.
+            (
+                read_trusted_source(&layout.script_path())?,
+                serde_json::from_str(&read_trusted_source(&layout.args_path())?)?,
+                read_trusted_source(&layout.effort_path())
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+                false,
+            )
+        };
         let mut state = self
             .store
             .read_state(id)?
             .unwrap_or_else(|| RunState::new(entry.status, None, entry.updated_at_ms));
-        if recovered {
+        if recovered || entry.status == RunStatus::Interrupted {
             state.status = entry.status;
         }
         let revision = state.revision;
@@ -53,7 +66,10 @@ impl WorkflowManager {
         let handle = Arc::new(RunHandle {
             run_id: id.clone(),
             display_name: entry.display_name.clone(),
+            allow_fork_context: builtin && builtin_script(&script),
             script_path: layout.script_path(),
+            script,
+            effort,
             args,
             cancel: Mutex::new(CancellationToken::new()),
             execution: tokio::sync::Mutex::new(()),

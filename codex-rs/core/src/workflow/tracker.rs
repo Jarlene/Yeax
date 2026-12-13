@@ -14,7 +14,7 @@ use serde::Serialize;
 /// Maximum retained history rows per run.
 pub(crate) const MAX_HISTORY_ROWS: usize = 200;
 /// Maximum retained agent rows per run (oldest terminal rows drop first).
-pub(crate) const MAX_AGENT_ROWS: usize = 64;
+pub(crate) const MAX_AGENT_ROWS: usize = 256;
 /// Maximum length of one history/event message.
 pub(crate) const MAX_EVENT_MESSAGE_BYTES: usize = 4_096;
 
@@ -67,7 +67,7 @@ impl RunStatus {
         }
     }
 
-    /// Terminal statuses are reported once and never transition again.
+    /// A failed or cancelled execution is terminal until an explicit resume.
     pub(crate) fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -79,10 +79,7 @@ impl RunStatus {
     /// larger budget, so it is not terminal.
     #[allow(dead_code)]
     pub(crate) fn is_reportable_completion(self) -> bool {
-        matches!(
-            self,
-            Self::Complete | Self::Failed | Self::Cancelled | Self::BudgetLimited
-        )
+        self.is_terminal() || self == Self::BudgetLimited
     }
 
     pub(crate) fn is_paused(self) -> bool {
@@ -197,6 +194,12 @@ pub(crate) struct AgentRow {
     pub finished_at_ms: Option<u64>,
     #[serde(default)]
     pub tokens_used: u64,
+    #[serde(default)]
+    pub activity: Option<String>,
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +274,8 @@ pub(crate) struct Tracker {
     result_summary: Option<String>,
     degraded_fields: Vec<String>,
     started: Instant,
+    active_since: Option<Instant>,
+    accumulated_ms: u64,
     clock_ms: u64,
 }
 
@@ -312,6 +317,8 @@ impl Tracker {
             result_summary: None,
             degraded_fields: Vec::new(),
             started: Instant::now(),
+            active_since: Some(Instant::now()),
+            accumulated_ms: 0,
             clock_ms: started_ms,
         }
     }
@@ -373,6 +380,36 @@ impl Tracker {
         self.touch();
     }
 
+    pub(crate) fn set_agent_progress(
+        &mut self,
+        agent_id: &str,
+        activity: Option<String>,
+        tokens_used: u64,
+        context_tokens: Option<u64>,
+        context_window: Option<u64>,
+    ) {
+        if let Some(row) = self.agents.get_mut(agent_id)
+            && row.phase == AgentPhase::Running
+        {
+            let tokens = tokens_used.max(row.tokens_used);
+            if tokens != row.tokens_used
+                || activity
+                    .as_ref()
+                    .is_some_and(|s| Some(s) != row.activity.as_ref())
+                || context_tokens.is_some_and(|n| Some(n) != row.context_tokens)
+                || context_window.is_some_and(|n| Some(n) != row.context_window)
+            {
+                if activity.is_some() {
+                    row.activity = activity;
+                }
+                row.tokens_used = tokens;
+                row.context_tokens = context_tokens.or(row.context_tokens);
+                row.context_window = context_window.or(row.context_window);
+                self.touch();
+            }
+        }
+    }
+
     pub(crate) fn set_agent_model(&mut self, agent_id: &str, model: String) {
         if let Some(agent) = self.agents.get_mut(agent_id) {
             agent.model = Some(model);
@@ -402,6 +439,9 @@ impl Tracker {
                 workflow_phase,
                 started_at_ms: now_ms,
                 finished_at_ms: None,
+                activity: None,
+                context_tokens: None,
+                context_window: None,
                 tokens_used: 0,
             },
         );
@@ -423,7 +463,8 @@ impl Tracker {
         if let Some(row) = self.agents.get_mut(agent_id) {
             row.phase = phase;
             row.finished_at_ms = Some(now_ms);
-            row.tokens_used = tokens_used;
+            row.tokens_used = tokens_used.max(row.tokens_used);
+            row.activity = None;
             let label = row.label.clone();
             self.push_event("agent_finished", label, None).ok();
         }
@@ -461,6 +502,16 @@ impl Tracker {
         Ok(())
     }
 
+    fn set_status(&mut self, status: RunStatus) {
+        if let Some(start) = self.active_since.take() {
+            self.accumulated_ms = self
+                .accumulated_ms
+                .saturating_add(duration_ms(start.elapsed()));
+        }
+        self.active_since = (status == RunStatus::Active).then(Instant::now);
+        self.status = status;
+    }
+
     pub(crate) fn pause(
         &mut self,
         reason: PauseReason,
@@ -473,7 +524,7 @@ impl Tracker {
             });
         }
         let message = message.into();
-        self.status = reason.status();
+        self.set_status(reason.status());
         self.pause_message = Some(message.clone());
         self.push_event(
             "paused",
@@ -496,13 +547,15 @@ impl Tracker {
                 current,
                 requested: current,
             })?;
-            if requested <= current {
+            if requested <= current || requested <= self.budget.spent {
                 return Err(TrackerError::ResumeRequiresHigherBudget { current, requested });
             }
-            self.budget.total = Some(requested);
+        }
+        if let Some(requested) = agent_budget {
+            self.budget.total = Some(requested.max(self.budget.total.unwrap_or_default()));
             self.budget.recompute_remaining();
         }
-        self.status = RunStatus::Active;
+        self.set_status(RunStatus::Active);
         self.result_summary = None;
         self.pause_message = None;
         self.push_event("resumed", "workflow resumed", None)?;
@@ -516,7 +569,7 @@ impl Tracker {
                 action: "stop",
             });
         }
-        self.status = RunStatus::Cancelled;
+        self.set_status(RunStatus::Cancelled);
         self.push_event("cancelled", "workflow cancelled", None)?;
         Ok(())
     }
@@ -536,12 +589,22 @@ impl Tracker {
                 action: "limit budget",
             });
         }
-        self.status = RunStatus::BudgetLimited;
+        self.set_status(RunStatus::BudgetLimited);
         self.result_summary = summary;
         self.push_event("budget_limited", "agent budget exhausted", None)
     }
 
-    #[allow(dead_code)]
+    /// A failed durable checkpoint invalidates even a just-computed result.
+    pub(crate) fn checkpoint_failed(&mut self) {
+        self.note_degraded("checkpoint");
+        self.set_status(RunStatus::Interrupted);
+        self.budget.usage_incomplete = true;
+        self.result_summary = None;
+        let message = "Workflow checkpoint failed. Check storage and start a new run.";
+        self.pause_message = Some(message.into());
+        let _ = self.push_event("interrupted", message, None);
+    }
+
     pub(crate) fn mark_interrupted(&mut self) -> Result<(), TrackerError> {
         if self.status.is_terminal() {
             return Err(TrackerError::InvalidTransition {
@@ -549,10 +612,10 @@ impl Tracker {
                 action: "interrupt",
             });
         }
-        self.status = RunStatus::Interrupted;
+        self.set_status(RunStatus::Interrupted);
         self.push_event(
             "interrupted",
-            "workflow interrupted by process restart",
+            "workflow interrupted before cleanup completed",
             None,
         )
     }
@@ -567,7 +630,7 @@ impl Tracker {
         if self.status.is_terminal() {
             return Ok(());
         }
-        self.status = status;
+        self.set_status(status);
         self.result_summary = summary.clone();
         self.push_event(kind, summary.unwrap_or_else(|| kind.to_string()), None)
     }
@@ -592,7 +655,11 @@ impl Tracker {
             phases: self.phases.clone(),
             current_phase: self.current_phase.clone(),
             budget: self.budget.clone(),
-            elapsed_ms: duration_ms(self.started.elapsed()),
+            elapsed_ms: self.accumulated_ms.saturating_add(
+                self.active_since
+                    .map(|s| duration_ms(s.elapsed()))
+                    .unwrap_or_default(),
+            ),
             active_agents,
             current_agent_label: agents
                 .iter()
@@ -647,6 +714,17 @@ mod tests;
 
 impl Tracker {
     pub(crate) fn restore(&mut self, state: super::store::RunState) {
+        self.active_since = None;
+        self.accumulated_ms = state
+            .elapsed_ms
+            .unwrap_or_else(|| state.updated_at_ms.saturating_sub(self.clock_ms));
+        self.history = state.history;
+        self.last_event = self.history.last().map(|event| event.message.clone());
+        self.last_event_at_ms = self.history.last().map(|event| event.at_ms);
+        self.last_event_detail = state.last_event_detail;
+        self.pause_message = state.pause_message;
+        self.budget.usage_incomplete = state.usage_incomplete || state.status == RunStatus::Active;
+        self.degraded_fields = state.degraded_fields;
         self.status = state.status;
         self.revision = state.revision;
         self.current_phase = state.current_phase;
@@ -662,6 +740,7 @@ impl Tracker {
         for mut row in state.agents {
             if row.phase == AgentPhase::Running {
                 row.phase = AgentPhase::Cancelled;
+                row.activity = None;
                 row.finished_at_ms = Some(state.updated_at_ms);
                 self.revision = self.revision.saturating_add(1);
             }

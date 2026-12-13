@@ -156,6 +156,7 @@ pub(crate) use workflow::WorkflowCard;
 pub(crate) use workflow::WorkflowCardChange;
 pub(crate) use workflow::WorkflowCardStore;
 pub(crate) use workflow::WorkflowHistoryCell;
+pub(crate) use workflow::workflow_agent_row;
 
 #[cfg(test)]
 mod tests;

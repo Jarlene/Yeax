@@ -146,7 +146,7 @@ impl SlashCommand {
                 "research a query with parallel agents and write a cited report"
             }
             SlashCommand::Workflow => "start, list, pause, resume, stop, or save a workflow run",
-            SlashCommand::Workflows => "show workflow runs for the current thread",
+            SlashCommand::Workflows => "search saved workflows or view runs for the current thread",
             SlashCommand::Voice => "start or stop voice; use /voice settings to choose a voice",
             SlashCommand::Goal => "set or view the goal for a long-running task",
             SlashCommand::Agents => "open the agent command center",

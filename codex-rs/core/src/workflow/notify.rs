@@ -116,6 +116,9 @@ pub(crate) fn snapshot_to_event(
                 model: agent.model.clone(),
                 state: agent_state(agent.phase).to_string(),
                 tokens_used: agent.tokens_used,
+                activity: agent.activity.clone(),
+                context_tokens: agent.context_tokens,
+                context_window: agent.context_window,
                 duration_ms: finished.saturating_sub(agent.started_at_ms),
             }
         })
@@ -156,61 +159,109 @@ pub(crate) fn spawn_event_forwarder(
 ) {
     let thread_id = session.thread_id();
     let mut receiver = manager.subscribe();
+    let mut pending = std::collections::VecDeque::from(manager.list());
+    let manager = Arc::downgrade(&manager);
     let session = Arc::downgrade(&session);
     tokio::spawn(async move {
         let mut gate = RevisionGate::default();
         loop {
-            match receiver.recv().await {
-                Ok(snapshot) => {
-                    if !gate.accept(&snapshot) {
+            let snapshot = if let Some(snapshot) = pending.pop_front() {
+                snapshot
+            } else {
+                match receiver.recv().await {
+                    Ok(snapshot) => snapshot,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let Some(manager) = manager.upgrade() else {
+                            break;
+                        };
+                        pending.extend(manager.list());
                         continue;
                     }
-                    let event = Event {
-                        id: snapshot.run_id.clone(),
-                        msg: EventMsg::WorkflowUpdated(snapshot_to_event(
-                            thread_id,
-                            &snapshot,
-                            super::host_service::now_ms(),
-                        )),
-                    };
-                    let Some(session) = session.upgrade() else {
-                        break;
-                    };
-                    session.send_event_ephemeral(event).await;
-                    if snapshot.status.is_reportable_completion() && !session.turn_starts_closed() {
-                        let root = codex_protocol::AgentPath::root();
-                        let Ok(sender) = root.join(&snapshot.run_id) else {
-                            continue;
-                        };
-                        let message = serde_json::json!({
-                            "workflow":snapshot.name,
-                            "run_id":snapshot.run_id,
-                            "status":snapshot.status.as_str(),
-                            "objective":snapshot.objective,
-                            "result":snapshot.result_summary,
-                            "run_dir":session.workflow_manager.get().and_then(|manager|manager.run_dir(&snapshot.run_id)),
-                        });
-                        let communication = codex_protocol::protocol::InterAgentCommunication::new(
-                            sender,
-                            root,
-                            Vec::new(),
-                            message.to_string(),
-                            true,
-                        );
-                        session
-                            .input_queue
-                            .enqueue_mailbox_communication(
-                                communication.into(),
-                                crate::TurnStartOptions::default(),
-                            )
-                            .await;
-                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            let (Some(session), Some(manager)) = (session.upgrade(), manager.upgrade()) else {
+                break;
+            };
+            if !gate.accept(&snapshot) {
+                continue;
+            }
+            let event = Event {
+                id: snapshot.run_id.clone(),
+                msg: EventMsg::WorkflowUpdated(snapshot_to_event(
+                    thread_id,
+                    &snapshot,
+                    super::host_service::now_ms(),
+                )),
+            };
+            session.send_event_ephemeral(event).await;
+            if !snapshot.status.is_reportable_completion() || session.turn_starts_closed() {
+                continue;
+            }
+            let Some(run_dir) = manager.run_dir(&snapshot.run_id) else {
+                continue;
+            };
+            let receipt = run_dir.join("notified-revision");
+            if already_notified(&receipt, snapshot.revision) {
+                continue;
+            }
+            let root = codex_protocol::AgentPath::root();
+            let Ok(sender) = root.join(&snapshot.run_id) else {
+                continue;
+            };
+            let mut message = serde_json::json!({
+                "workflow":snapshot.name,
+                "run_id":snapshot.run_id,
+                "status":snapshot.status.as_str(),
+                "objective":snapshot.objective,
+                "result":snapshot.result_summary,
+                "run_dir":run_dir,
+            });
+            if snapshot.status == super::tracker::RunStatus::BudgetLimited {
+                let used = snapshot
+                    .budget
+                    .spent
+                    .max(snapshot.budget.total.unwrap_or_default());
+                message["next_step"] = if used >= codex_workflow::MAX_AGENT_BUDGET {
+                    "Maximum agent budget reached. Start another workflow to continue.".into()
+                } else {
+                    format!(
+                        "/workflow resume {} --agent-budget {}",
+                        snapshot.run_id,
+                        used.saturating_add(64)
+                            .min(codex_workflow::MAX_AGENT_BUDGET)
+                    )
+                    .into()
+                };
+            }
+            let communication = codex_protocol::protocol::InterAgentCommunication::new(
+                sender,
+                root,
+                Vec::new(),
+                message.to_string(),
+                true,
+            );
+            session
+                .input_queue
+                .enqueue_mailbox_communication(
+                    communication.into(),
+                    crate::TurnStartOptions::default(),
+                )
+                .await;
+            if let Err(error) =
+                super::persist::atomic_write(&receipt, snapshot.revision.to_string().as_bytes(), 20)
+            {
+                tracing::warn!(%error,"could not save workflow notification receipt");
             }
         }
     });
+}
+
+fn already_notified(receipt: &std::path::Path, revision: u64) -> bool {
+    super::store::read_record(receipt, 20)
+        .ok()
+        .flatten()
+        .is_some_and(|bytes| bytes == revision.to_string().as_bytes())
 }
 
 /// Test-only status reachability helper kept next to the mapping.
