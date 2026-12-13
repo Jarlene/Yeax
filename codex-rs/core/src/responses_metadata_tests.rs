@@ -28,6 +28,34 @@ fn metadata_with_remote(url: &str) -> CodexResponsesMetadata {
 }
 
 #[test]
+fn memory_positive_status_requires_matching_head_and_unknown_full_status() {
+    let root = std::path::Path::new("/workspace/東京");
+    let mut metadata = metadata_with_remote("https://example.invalid/repo");
+    metadata.request_kind = Some(CodexResponsesRequestKind::Memory);
+    let observation = |head: &str| codex_git_utils::GitWorktreeStatus {
+        head_commit_hash: Some(codex_git_utils::GitSha::new(head)),
+        has_changes: true,
+    };
+    metadata.apply_memory_git_change_observation(root, observation("abc123"));
+    assert_eq!(
+        metadata.workspaces["/workspace/東京"].has_changes,
+        Some(false)
+    );
+    metadata
+        .workspaces
+        .get_mut("/workspace/東京")
+        .unwrap()
+        .has_changes = None;
+    metadata.apply_memory_git_change_observation(root, observation("other"));
+    assert_eq!(metadata.workspaces["/workspace/東京"].has_changes, None);
+    metadata.apply_memory_git_change_observation(root, observation("abc123"));
+    assert_eq!(
+        metadata.workspaces["/workspace/東京"].has_changes,
+        Some(true)
+    );
+}
+
+#[test]
 fn turn_metadata_keeps_the_exact_boundary_and_omits_an_overlong_remote() {
     let prefix = "https://example.invalid/";
     let initial_len = metadata_with_remote(prefix)
@@ -54,6 +82,58 @@ fn turn_metadata_keeps_the_exact_boundary_and_omits_an_overlong_remote() {
         serde_json::from_str::<Value>(canonical).unwrap()["workspaces"]["/workspace/東京"],
         json!({"latest_git_commit_hash":"abc123","has_changes":false})
     );
+}
+
+#[test]
+fn websocket_refresh_preserves_remotes_that_fit_before_status_arrived() {
+    let with_status = |padding: usize| {
+        let mut metadata = metadata_with_remote("https://example.invalid/origin");
+        let url = format!("https://example.invalid/{}", "x".repeat(padding));
+        metadata
+            .workspaces
+            .get_mut("/workspace/東京")
+            .unwrap()
+            .associated_remote_urls
+            .as_mut()
+            .unwrap()
+            .insert(
+                "upstream".into(),
+                SanitizedGitUrl::try_from(url.as_str()).unwrap(),
+            );
+        metadata
+    };
+    let frame = |metadata: &CodexResponsesMetadata| {
+        metadata.client_metadata(/*include_internal*/ true)[X_CODEX_TURN_METADATA_HEADER].clone()
+    };
+    let boundary = MAX_TURN_METADATA_BYTES - frame(&with_status(0)).len();
+    assert_eq!(frame(&with_status(boundary)).len(), MAX_TURN_METADATA_BYTES);
+
+    // Exactly fits, one byte over, and upstream was already too long to send.
+    for (padding, keep_status) in [
+        (boundary, true),
+        (boundary + 1, false),
+        (MAX_TURN_METADATA_BYTES, true),
+    ] {
+        let mut metadata = with_status(padding);
+        let latest = metadata.workspaces.clone();
+        metadata
+            .workspaces
+            .get_mut("/workspace/東京")
+            .unwrap()
+            .has_changes = None;
+        let mut expected: Value = serde_json::from_str(&frame(&metadata)).unwrap();
+        if keep_status {
+            expected["workspaces"]["/workspace/東京"]["has_changes"] = json!(false);
+        }
+        let (sender, receiver) = watch::channel(metadata.workspaces.clone());
+        metadata.workspace_updates = Some(receiver);
+        sender.send(latest).unwrap();
+        metadata.refresh_websocket_workspaces();
+        assert_eq!(
+            serde_json::from_str::<Value>(&frame(&metadata)).unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]

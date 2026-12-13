@@ -293,6 +293,14 @@ fn render_debug_config_lines(
         ));
     }
 
+    if let Some(allow_local) = requirements.allow_local.as_ref() {
+        requirement_lines.push(requirement_line(
+            "allow_local",
+            allow_local.value.to_string(),
+            Some(&allow_local.source),
+        ));
+    }
+
     if requirements_toml.guardian_policy_config.is_some() {
         requirement_lines.push(requirement_line(
             "guardian_policy_config",
@@ -551,6 +559,7 @@ fn format_network_constraints(network: &NetworkConstraints) -> String {
         enabled,
         http_port,
         socks_port,
+        transparent_tcp,
         allow_upstream_proxy,
         dangerously_allow_non_loopback_proxy,
         dangerously_allow_all_unix_sockets,
@@ -570,6 +579,9 @@ fn format_network_constraints(network: &NetworkConstraints) -> String {
     }
     if let Some(socks_port) = socks_port {
         parts.push(format!("socks_port={socks_port}"));
+    }
+    if let Some(transparent_tcp) = transparent_tcp {
+        parts.push(format!("transparent_tcp={transparent_tcp}"));
     }
     if let Some(allow_upstream_proxy) = allow_upstream_proxy {
         parts.push(format!("allow_upstream_proxy={allow_upstream_proxy}"));
@@ -893,6 +905,12 @@ interrupt_message = false
                 /*value*/ false,
                 RequirementSource::LegacyManagedConfigTomlFromMdm,
             )),
+            allow_local: Some(Sourced::new(
+                /*value*/ false,
+                RequirementSource::SystemRequirementsToml {
+                    file: requirements_file.clone(),
+                },
+            )),
             feature_requirements: Some(Sourced::new(
                 FeatureRequirementsToml {
                     entries: BTreeMap::from([("guardian_approval".to_string(), true)]),
@@ -903,6 +921,7 @@ interrupt_message = false
             network: Some(Sourced::new(
                 NetworkConstraints {
                     enabled: Some(true),
+                    transparent_tcp: Some(true),
                     domains: Some(NetworkDomainPermissionsToml {
                         entries: BTreeMap::from([(
                             "example.com".to_string(),
@@ -936,6 +955,7 @@ interrupt_message = false
         };
 
         let requirements_toml = ConfigRequirementsToml {
+            gateway: None,
             config_server: None,
             application: None,
             allowed_login_methods: None,
@@ -947,6 +967,7 @@ interrupt_message = false
             log_dir: Some(log_dir),
             model_catalog_json: Some(model_catalog_json),
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             check_for_update_on_startup: Some(false),
             allow_login_shell: Some(false),
@@ -963,6 +984,7 @@ interrupt_message = false
             allow_managed_hooks_only: Some(true),
             allow_appshots: Some(false),
             allow_remote_control: Some(false),
+            allow_local: Some(false),
             allow_browser_and_computer_use: None,
             computer_use: None,
             browser_use: None,
@@ -1044,6 +1066,10 @@ interrupt_message = false
             "allow_remote_control: false (source: {requirements_source})"
         )));
         assert!(rendered.contains(&format!(
+            "allow_local: false (source: {})",
+            requirements_file.as_path().display()
+        )));
+        assert!(rendered.contains(&format!(
             "guardian_policy_config: configured (source: {requirements_source})"
         )));
         assert!(rendered.contains(&format!(
@@ -1053,7 +1079,7 @@ interrupt_message = false
             "enforce_residency: us (source: {requirements_source})"
         )));
         assert!(rendered.contains(&format!(
-            "network_proxy: enabled=true, domains={{example.com=allow}}, review_domains={{api.example.com}}, header_injections=1 hosts={{api.example.com}} (source: {requirements_source})"
+            "network_proxy: enabled=true, transparent_tcp=true, domains={{example.com=allow}}, review_domains={{api.example.com}}, header_injections=1 hosts={{api.example.com}} (source: {requirements_source})"
         )));
         assert!(!rendered.contains("secret-looking-value"));
         assert!(
@@ -1412,6 +1438,8 @@ approval_policy = "never"
                                 timeout_sec: Some(10),
                                 r#async: false,
                                 status_message: Some("checking".to_string()),
+                                on_failure: None,
+                                include_workspace_roots: false,
                                 additional_context_limit: None,
                             }],
                         }],

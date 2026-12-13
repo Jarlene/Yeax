@@ -124,7 +124,7 @@ impl ChatComposer {
             .as_ref()
             .map_or(0, |strip| strip.desired_height(area.width) + 1);
         let shortcuts_above = self.shortcuts_above_composer(options);
-        let (composer_rect, popup_rect, mut footer_rect) = if shortcuts_above {
+        let (mut composer_rect, popup_rect, mut footer_rect) = if shortcuts_above {
             let [shortcuts, composer, footer] = Layout::vertical([
                 Constraint::Max(above_input),
                 Constraint::Min(3 + voice_rows),
@@ -183,6 +183,11 @@ impl ChatComposer {
         let available = textarea_rect.height.saturating_sub(consumed);
         textarea_rect.y = thumbnails.bottom();
         textarea_rect.height = available - thumbnails.height;
+        // A default-background tail keeps fading stars from triggering a clear
+        // to the end of the row through an out-of-band Sixel image.
+        if composer_rect.width > options.surface_right_reserve {
+            composer_rect.width -= options.surface_right_reserve;
+        }
         ComposerLayout {
             thumbnails,
             status,
@@ -219,9 +224,19 @@ impl ChatComposer {
         }
 
         let state = *self.draft.textarea_state.borrow();
-        self.draft
+        let (x, y) = self
+            .draft
             .textarea
-            .cursor_pos_with_state(layout.textarea, state)
+            .cursor_pos_with_state(layout.textarea, state)?;
+        let advance = self.preview_at(layout.textarea, x).is_some();
+        Some((x + u16::from(advance), y))
+    }
+
+    pub(super) fn preview_at(&self, area: Rect, x: u16) -> Option<(char, usize)> {
+        self.draft.preview_started?;
+        let ch = self.draft.paste_burst.pending_char()?;
+        let suffix = self.draft.textarea.preview_suffix_width(area, x)?;
+        Some((ch, suffix))
     }
 
     pub(crate) fn desired_height_with_options(
@@ -229,7 +244,8 @@ impl ChatComposer {
         width: u16,
         options: ComposerRenderOptions<'_>,
     ) -> u16 {
-        let rows = self.composer_rows(width, options.max_height.unwrap_or(u16::MAX), options);
+        let height = self.height_budget(width, options);
+        let rows = self.composer_rows(width, height, options);
         [
             rows.input,
             rows.above_input,
@@ -280,7 +296,7 @@ impl ChatComposer {
             || matches!(
                 self.footer_mode(),
                 FooterMode::HistorySearch
-                    | FooterMode::ShortcutOverlay
+                    | FooterMode::ShortcutOverlay(_)
                     | FooterMode::QuitShortcutReminder
                     | FooterMode::EscHint
             );
@@ -296,7 +312,7 @@ impl ChatComposer {
         let find_active = options
             .footer
             .is_some_and(|footer| footer.cursor_column.is_some());
-        let footer = FooterLayout::new(
+        let mut footer = FooterLayout::new(
             workspace_height,
             self.footer_hint_height(width, options),
             /*priority_hint_rows*/ if find_active { 2 } else { 1 },
@@ -313,6 +329,16 @@ impl ChatComposer {
             available -= thumbnails;
         } else {
             thumbnails = 0;
+        }
+        if self.footer.status_line_enabled
+            && footer.wanted_hints == 0
+            && wanted_status > 0
+            && wanted_status < footer.cap.min(available)
+            && self.attachments.is_empty()
+            && !options.is_dialog_backdrop
+            && self.passive_hints(options).is_some()
+        {
+            footer.wanted_hints = 1;
         }
         ComposerRows {
             input: input_height,

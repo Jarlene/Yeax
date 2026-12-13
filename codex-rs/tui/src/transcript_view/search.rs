@@ -333,7 +333,7 @@ impl TranscriptView {
         mode.table_caret = origin.table_caret;
         mode.preferred_column = origin.preferred_column;
         selection.set_keyboard_range(origin.start, origin.end);
-        if self.table_mark().is_some() {
+        if self.table_mark().is_some() || self.marked_block().is_some() {
             self.sync_select_range(cells);
         }
     }
@@ -467,6 +467,74 @@ impl TranscriptView {
         }
     }
 
+    /// Thumbnails and receipts replace cells without changing the searchable body.
+    /// Move a hit and its ongoing scan together, preserving their body offsets.
+    pub(crate) fn refresh_dot_find(
+        &mut self,
+        old: &[Arc<dyn HistoryCell>],
+        new: &[Arc<dyn HistoryCell>],
+    ) {
+        use crate::dot::irc::DotMessageCell;
+        if !self.search.is_active() || self.snapshot().is_some() {
+            return;
+        }
+        if old.len() != new.len() {
+            return self.restart_search();
+        }
+        for (a, b) in old.iter().zip(new) {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            let (Some(left), Some(right)) = (
+                DotMessageCell::from_cell(a.as_ref()),
+                DotMessageCell::from_cell(b.as_ref()),
+            ) else {
+                return self.restart_search();
+            };
+            if left.message.id != right.message.id
+                || left.message.content.text != right.message.content.text
+            {
+                return self.restart_search();
+            }
+            let previous = EntryKey::cell(a);
+            let next = EntryKey::cell(b);
+            if let Progress::Scanning(cursor) = &mut self.search.progress
+                && cursor.anchor.key == previous
+            {
+                cursor.anchor.key = next;
+                self.search.scanning_layout = None;
+            }
+            if self.search.page_start == Some(previous) {
+                self.search.page_start = Some(next);
+            }
+            let Some(hit) = self
+                .search
+                .current
+                .as_mut()
+                .filter(|hit| hit.anchor.key == previous)
+            else {
+                continue;
+            };
+            let Some(mut layout) = TextLayout::from_dot_source(
+                b,
+                hit.layout.width,
+                hit.layout
+                    .dot_frame
+                    .as_ref()
+                    .and_then(|frame| frame.protocol),
+                self.cache.cell_size(),
+            )
+            .filter(|layout| layout.text() == hit.layout.text()) else {
+                return self.restart_search();
+            };
+            if hit.layout.separated {
+                layout = layout.with_leading_separator();
+            }
+            hit.anchor.key = next;
+            hit.layout = Arc::new(layout);
+        }
+    }
+
     /// Drop an in-progress scan of a live revision when the visible source changes. A match
     /// already being read has its own snapshot and remains valid until navigation leaves it.
     pub(super) fn invalidate_live_search(&mut self) {
@@ -596,6 +664,15 @@ impl TranscriptView {
         cells: &[Arc<dyn HistoryCell>],
         inserted: Range<usize>,
     ) {
+        self.history_page_loaded(cells, inserted, /*inserted_images*/ None);
+    }
+
+    pub(crate) fn history_page_loaded(
+        &mut self,
+        cells: &[Arc<dyn HistoryCell>],
+        inserted: Range<usize>,
+        inserted_images: Option<Range<usize>>,
+    ) {
         self.invalidate_turn_details_from(/*index*/ 0);
         // With only a header and live output, the first older page extends the canonical tail.
         if !inserted.is_empty()
@@ -604,7 +681,17 @@ impl TranscriptView {
         {
             self.last_tail = cells.last().map(EntryKey::cell);
         }
+        let image_span = inserted_images.map(|images| {
+            // The older-page prepend shifts the separately inserted images.
+            let len = inserted.len();
+            self.prepend_snapshot_history(cells, images.start + len..images.end + len)
+        });
         let inserted = self.prepend_snapshot_history(cells, inserted);
+        let inserted = if inserted.is_empty() {
+            image_span.unwrap_or(inserted)
+        } else {
+            inserted
+        };
         if let Position::Reading(anchor) = self.position {
             let index = self.resolve(cells, anchor);
             self.position = Position::Reading(Anchor {

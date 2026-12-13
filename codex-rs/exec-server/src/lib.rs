@@ -20,6 +20,7 @@ mod file_handle;
 mod forward;
 mod fs_helper;
 mod fs_helper_main;
+mod fs_helper_pool;
 mod fs_sandbox;
 mod local_file_system;
 mod local_file_system_read;
@@ -122,12 +123,14 @@ pub use environment::EnvironmentConnectionState;
 pub use environment::EnvironmentManager;
 pub use environment::EnvironmentObservedStatus;
 pub use environment::EnvironmentReadyInfo;
+pub use environment::ExecutorPolicyInputs;
 pub use environment::LOCAL_ENVIRONMENT_ID;
 pub use environment::MAX_SELECTED_CAPABILITY_ROOTS;
 pub use environment::REMOTE_ENVIRONMENT_ID;
 pub use environment::RemoteEnvironmentOptions;
 pub use environment::supports_capability_discovery_v2;
 pub use environment_bootstrap::PreparedEnvironmentManager;
+pub use environment_config::ExecutorConfigConnection;
 pub use environment_provider::DefaultEnvironmentProvider;
 pub use environment_provider::EnvironmentProvider;
 pub use environment_provider::EnvironmentProviderFuture;
@@ -151,6 +154,7 @@ pub use process::ExecProcess;
 pub use process::ExecProcessEvent;
 pub use process::ExecProcessEventReceiver;
 pub use process::ExecProcessFuture;
+pub use process::ExecStartOptions;
 pub use process::StartedExecProcess;
 pub use protocol::ByteChunk;
 pub use protocol::CAPABILITIES_DISCOVER_V2_METHOD;
@@ -260,4 +264,4 @@ pub use telemetry::ExecServerTelemetry;
 pub use sandbox_integrity::run_integrity_checks;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub async fn run_integrity_checks(_request: &codex_sandboxing::SandboxExecRequest) {}
+pub async fn run_integrity_checks(_request: codex_sandboxing::SandboxIntegrityRequest<'_>) {}

@@ -16,6 +16,15 @@ pub struct ProjectEnvironment {
     pub cwd: Option<String>,
 }
 
+/// An explicit saved environment or the default environment with a project checkout.
+#[derive(Clone, Debug)]
+pub enum EnvironmentSelection {
+    Saved(String),
+    Project(ProjectEnvironment),
+}
+
+pub(super) const DEFAULT_ENVIRONMENT_CONFIG_ID: &str = "asenvcfg_base";
+
 impl std::fmt::Debug for ProjectEnvironment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ProjectEnvironment([redacted])")
@@ -33,25 +42,48 @@ impl Client {
         model: Option<String>,
         model_provider: Option<String>,
     ) -> Result<crate::ThreadActivation, Error> {
-        self.prewarm_thread(model, model_provider, /*project*/ None)
+        self.prewarm_thread(model, model_provider, /*environment*/ None)
             .await
     }
 
-    /// Prewarm a coding thread, deferring executor readiness for a selected project checkout.
+    /// Prewarm a coding thread, deferring executor readiness for an explicit environment.
     pub async fn prewarm_thread(
         &self,
         model: Option<String>,
         model_provider: Option<String>,
-        project: Option<ProjectEnvironment>,
+        environment: Option<EnvironmentSelection>,
     ) -> Result<crate::ThreadActivation, Error> {
-        let deferred_environment = project.is_some().then_some(true);
-        let managed = match project {
-            Some(ProjectEnvironment {
+        self.prewarm_thread_with_service_name(
+            model,
+            model_provider,
+            environment,
+            /*service_name*/ None,
+            /*effort*/ None,
+        )
+        .await
+    }
+
+    /// Prewarm with the service attribution supplied by the originating client.
+    pub async fn prewarm_thread_with_service_name(
+        &self,
+        model: Option<String>,
+        model_provider: Option<String>,
+        environment: Option<EnvironmentSelection>,
+        service_name: Option<String>,
+        effort: Option<String>,
+    ) -> Result<crate::ThreadActivation, Error> {
+        let deferred_environment = environment.is_some().then_some(true);
+        let managed = match environment {
+            Some(EnvironmentSelection::Saved(id)) => wire::ManagedEnvironment {
+                environment_config_id: Some(id),
+                ..Default::default()
+            },
+            Some(EnvironmentSelection::Project(ProjectEnvironment {
                 name,
                 origin_urls,
                 cwd,
-            }) => wire::ManagedEnvironment {
-                environment_config_id: Some("asenvcfg_base".to_owned()),
+            })) => wire::ManagedEnvironment {
+                environment_config_id: Some(DEFAULT_ENVIRONMENT_CONFIG_ID.to_owned()),
                 cwd,
                 overrides: Some(wire::EnvironmentOverrides {
                     repositories: Some(wire::RepositoryOverrides {
@@ -70,8 +102,13 @@ impl Client {
         let response = self
             .raw_unary(
                 wire::PrewarmRequest {
+                    config: effort.map(|model_reasoning_effort| wire::ThreadConfig {
+                        model_reasoning_effort: Some(model_reasoning_effort),
+                    }),
                     model,
                     model_provider,
+                    // Cloud discovery filters on the originator recorded at creation.
+                    service_name,
                     plugins_mcp: Some(wire::PluginsMcp {
                         product_sku: Some("codex".to_owned()),
                     }),
@@ -115,16 +152,25 @@ mod wire {
 
     #[derive(Clone, Message)]
     pub(super) struct PrewarmRequest {
+        #[prost(message, optional, tag = "5")]
+        pub config: Option<ThreadConfig>,
         #[prost(message, optional, tag = "10")]
         pub environments: Option<EnvironmentList>,
         #[prost(string, optional, tag = "15")]
         pub model: Option<String>,
         #[prost(string, optional, tag = "16")]
         pub model_provider: Option<String>,
+        #[prost(string, optional, tag = "24")]
+        pub service_name: Option<String>,
         #[prost(message, optional, tag = "28")]
         pub plugins_mcp: Option<PluginsMcp>,
         #[prost(bool, optional, tag = "29")]
         pub deferred_environment: Option<bool>,
+    }
+    #[derive(Clone, Message)]
+    pub(super) struct ThreadConfig {
+        #[prost(string, optional, tag = "10")]
+        pub model_reasoning_effort: Option<String>,
     }
     #[derive(Clone, Message)]
     pub(super) struct PluginsMcp {

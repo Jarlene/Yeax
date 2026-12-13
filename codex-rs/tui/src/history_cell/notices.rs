@@ -5,6 +5,7 @@ use crate::style::accent_color;
 use crate::terminal_hyperlinks::LineWrapPolicy;
 use crate::terminal_hyperlinks::remap_source_wrapped_line;
 use crate::wrapping::adaptive_wrap_line_to_width;
+use codex_utils_cli::sanitize_terminal_text;
 
 #[cfg_attr(not(test), allow(dead_code))]
 const RECAP_HEADING: &str = "Conversation recap";
@@ -344,18 +345,28 @@ pub(crate) fn new_info_event(message: String, hint: Option<String>) -> PlainHist
     PlainHistoryCell { lines }
 }
 
-pub(crate) fn new_interruption_notice() -> PlainHistoryCell {
-    PlainHistoryCell::new(vec![
-        Line::from("■ Conversation interrupted - use /feedback if something went wrong")
-            .style(crate::style::secondary_text_style()),
-    ])
+#[derive(Debug)]
+pub(crate) struct InterruptionNotice(pub(crate) Option<String>);
+
+impl HistoryCell for InterruptionNotice {
+    fn display_lines(&self, _width: u16) -> Vec<Line<'static>> {
+        vec![
+            Line::from("■ Conversation interrupted - use /feedback if something went wrong")
+                .style(crate::style::secondary_text_style()),
+        ]
+    }
+
+    fn raw_lines(&self) -> Vec<Line<'static>> {
+        plain_lines(self.display_lines(/*width*/ u16::MAX))
+    }
 }
 
 pub(crate) fn new_error_event(message: String) -> PlainHistoryCell {
-    // Use a hair space (U+200A) to create a subtle, near-invisible separation
-    // before the text. VS16 is intentionally omitted to keep spacing tighter
-    // in terminals like Ghostty.
-    let lines: Vec<Line<'static>> = vec![vec![format!("■ {message}").red()].into()];
+    let message = sanitize_terminal_text(message.into());
+    let lines = prefix_lines(Text::from(message).lines, "■ ".into(), "".into())
+        .into_iter()
+        .map(Line::red)
+        .collect();
     PlainHistoryCell { lines }
 }
 

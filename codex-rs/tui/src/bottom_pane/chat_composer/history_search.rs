@@ -45,7 +45,7 @@ use super::ActivePopup;
 use super::ChatComposer;
 use super::ComposerDraft;
 use super::InputResult;
-use super::vim_history::VimHistory;
+use super::edit_history::EditHistory;
 use crate::app_event::AppEvent;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
@@ -65,7 +65,7 @@ pub(super) struct HistorySearchSession {
     /// Freeze the fallback only when background edits diverge from the saved draft.
     preview_draft: Option<ComposerDraft>,
     /// Same-draft Vim edits to restore when a temporary preview is canceled.
-    original_vim_history: VimHistory,
+    original_edit_history: EditHistory,
     /// Active and completed Vim commands suspended during temporary draft replacement.
     original_vim_state: VimPersistentState,
     /// Footer-owned query text typed or pasted while Ctrl+R search is active.
@@ -139,7 +139,7 @@ impl ChatComposer {
         self.popups.active = ActivePopup::None;
         self.attachments.clear_remote_image_selection();
         let original_draft = self.snapshot_draft();
-        let original_vim_history = std::mem::take(&mut self.vim_history);
+        let original_edit_history = std::mem::take(&mut self.edit_history);
         let mut original_vim_state = VimPersistentState::default();
         self.draft
             .textarea
@@ -147,7 +147,7 @@ impl ChatComposer {
         self.history_search = Some(HistorySearchSession {
             preview_draft: None,
             original_draft,
-            original_vim_history,
+            original_edit_history,
             original_vim_state,
             query: String::new(),
             status: HistorySearchStatus::Idle,
@@ -169,15 +169,17 @@ impl ChatComposer {
             return (InputResult::None, false);
         }
 
-        if Self::is_history_search_key(&key_event, &self.history_search_previous_keys)
+        if Self::is_history_search_key(&key_event, &self.keymap.composer.history_search_previous)
             || matches!(key_event.code, KeyCode::Up)
         {
             let result = self.history_search_in_direction(HistorySearchDirection::Older);
             return (result, true);
         }
 
-        if Self::is_history_search_forward_key(&key_event, &self.history_search_next_keys)
-            || matches!(key_event.code, KeyCode::Down)
+        if Self::is_history_search_forward_key(
+            &key_event,
+            &self.keymap.composer.history_search_next,
+        ) || matches!(key_event.code, KeyCode::Down)
         {
             let result = self.history_search_in_direction(HistorySearchDirection::Newer);
             return (result, true);
@@ -326,7 +328,7 @@ impl ChatComposer {
         self.history.reset_navigation();
         self.footer.mode = reset_mode_after_activity(self.footer.mode);
         self.with_sparkle_history_preview(|composer| composer.restore_draft(search.original_draft));
-        self.vim_history = search.original_vim_history;
+        self.edit_history = search.original_edit_history;
         self.draft
             .textarea
             .swap_vim_persistent_state(&mut search.original_vim_state);
@@ -633,8 +635,10 @@ mod tests {
         assert!(matches!(result, InputResult::Submitted { .. }));
 
         let mut keymap = RuntimeKeymap::defaults();
-        keymap.vim_normal.move_up = vec![key_hint::plain(KeyCode::F(2))];
-        keymap.vim_normal.move_down = vec![key_hint::plain(KeyCode::F(3))];
+        std::sync::Arc::make_mut(&mut keymap.vim_normal).move_up =
+            vec![key_hint::plain(KeyCode::F(2))];
+        std::sync::Arc::make_mut(&mut keymap.vim_normal).move_down =
+            vec![key_hint::plain(KeyCode::F(3))];
         composer.set_keymap_bindings(&keymap);
         composer.set_vim_enabled(/*enabled*/ true);
 
@@ -852,7 +856,9 @@ mod tests {
             .record_local_submission(HistoryEntry::new("git status".to_string()));
         composer.set_vim_enabled(/*enabled*/ true);
         let mut keymap = crate::keymap::RuntimeKeymap::defaults();
-        keymap.vim_normal.redo.clear();
+        std::sync::Arc::make_mut(&mut keymap.vim_normal)
+            .redo
+            .clear();
         composer.set_keymap_bindings(&keymap);
 
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));

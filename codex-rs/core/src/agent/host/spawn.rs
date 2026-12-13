@@ -28,7 +28,6 @@ use codex_protocol::SessionId;
 use codex_protocol::error::AgentErrorContext;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadSource;
 use std::sync::Arc;
 
@@ -86,8 +85,11 @@ async fn prepare_spawn_inputs(
     let snapshot = options.environments.as_ref().ok_or_else(|| {
         CodexErr::InvalidRequest("prepared spawn requires captured environments".into())
     })?;
+    let version = parent
+        .multi_agent_version()
+        .ok_or_else(|| CodexErr::InvalidRequest("missing invoking agent version".into()))?;
     let (initial_history, history_mode, dynamic_tools) = if options.fork_mode.is_some() {
-        let mut history_source = source.clone();
+               let mut history_source = source.clone();
         if let Some((previous, _)) = resume_from
             && let codex_protocol::protocol::SessionSource::SubAgent(
                 codex_protocol::protocol::SubAgentSource::ThreadSpawn {
@@ -133,20 +135,12 @@ async fn prepare_spawn_inputs(
             }
             *parent_thread_id = previous;
         }
-        let (history, mode) = prepare_forked_history(
-            &state,
-            &history_source,
-            &options,
-            &config,
-            MultiAgentVersion::V2,
-            resume_from.map(|(_, mode)| mode),
-        )
-        .await
-        .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
+        let (history, mode) = prepare_forked_history(&state, &source, &options, &config, version)
+            .await
+            .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
         (history, mode, Vec::new())
     } else {
-        let (mode, tools) =
-            fresh_child_history_and_tools(parent, &config, MultiAgentVersion::V2).await;
+        let (mode, tools) = fresh_child_history_and_tools(parent, &config, version).await;
         (InitialHistory::New, mode, tools)
     };
     if !std::ptr::eq(state.get_thread(caller).await?.as_ref(), parent) {
@@ -154,6 +148,7 @@ async fn prepare_spawn_inputs(
     }
     let exec_policy = inherited_exec_policy_for_parent(parent, &config).await;
     let mut thread_options = StartThreadOptions {
+        inherited_multi_agent_version: Some(version),
         request_country: options.request_country,
         session_source: Some(source),
         thread_source: Some(ThreadSource::Subagent),
@@ -178,6 +173,7 @@ async fn prepare_spawn_inputs(
     thread_options.inherited_environments = options.environments;
     let client_metadata = parent.session.app_server_client_metadata().await;
     let inheritance = PreparedChildInheritance {
+        spawn_service_tier: options.service_tier,
         instructions,
         exec_policy,
         originator: parent.session.originator().await,

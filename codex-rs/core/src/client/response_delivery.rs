@@ -1,11 +1,15 @@
 //! Settles completed responses and releases output according to the configured processing mode.
 
+use crate::client_common::ChargePosting;
 use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingEvent;
+use crate::client_common::SamplingOutput;
+use crate::client_common::sampling_output;
 use crate::hook_runtime::sampling::SamplingAttempt;
 use codex_api::ApiError;
 use codex_hooks::ModelRequestHookEvent;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -18,6 +22,7 @@ const MAX_BUFFERED_EVENTS: usize = 65_535;
 pub(super) struct ResponseDelivery {
     attempt: Option<SamplingAttempt>,
     held: Vec<ResponseEvent>,
+    wait_for_output: bool,
     pub(super) settlement_started: Arc<AtomicBool>,
     settlement: Option<(
         Arc<crate::session::session::Session>,
@@ -32,10 +37,12 @@ impl ResponseDelivery {
             Arc<crate::session::session::Session>,
             Arc<crate::session::turn_context::TurnContext>,
         )>,
+        wait_for_output: bool,
     ) -> Self {
         Self {
             attempt: attempt.take(),
             held: Vec::new(),
+            wait_for_output,
             settlement_started: Default::default(),
             settlement,
         }
@@ -49,6 +56,9 @@ impl ResponseDelivery {
     }
 
     fn holds(&self, item: &ResponseEvent) -> bool {
+        if self.wait_for_output && matches!(sampling_output(item), SamplingOutput::Provisional) {
+            return true;
+        }
         !matches!(
             item,
             ResponseEvent::Completed { .. } | ResponseEvent::SafetyBuffering(_)
@@ -64,7 +74,8 @@ impl ResponseDelivery {
         event: Result<ResponseEvent>,
         tx: &mpsc::Sender<SamplingEvent>,
     ) -> bool {
-        let passthrough = self.attempt.is_none() && self.settlement.is_none();
+        let passthrough =
+            self.attempt.is_none() && self.settlement.is_none() && !self.wait_for_output;
         if passthrough {
             return tx.send(event.into()).await.is_ok();
         }
@@ -81,7 +92,16 @@ impl ResponseDelivery {
                 }
                 return true;
             }
-            Ok(_) => return tx.send(event.into()).await.is_ok(),
+            Ok(item) => {
+                if self.wait_for_output && matches!(sampling_output(item), SamplingOutput::Accepted)
+                {
+                    self.wait_for_output = false;
+                    if !self.release_held(tx).await {
+                        return false;
+                    }
+                }
+                return tx.send(event.into()).await.is_ok();
+            }
         };
         let hooks = self.attempt.as_mut().and_then(|attempt| {
             let owner = attempt.owner_cancellation.clone();
@@ -125,24 +145,37 @@ impl ResponseDelivery {
         if let Some((session, turn)) = &self.settlement
             && let Ok(ResponseEvent::Completed { token_usage, .. }) = &terminal.event
         {
-            let usage = crate::client_common::SamplingUsage {
+            let mut usage = crate::client_common::SamplingUsage {
                 provider: token_usage.clone(),
                 charge: std::mem::take(&mut terminal.hook_output),
             };
-            session
+            usage.charge.posting = match session
                 .record_rollout_budget_usage(&turn.sub_id, &usage)
-                .await?;
-            terminal.hook_output = usage.charge;
-            terminal.hook_output.posted = true;
-        }
-        if terminal.event.is_ok() {
-            for item in std::mem::take(&mut self.held) {
-                if tx.send(Ok(item).into()).await.is_err() {
-                    return Ok(false);
+                .await
+            {
+                Ok(()) => ChargePosting::Posted,
+                Err(error)
+                    if matches!(error.details(), CodexErrorDetails::SessionBudgetExceeded) =>
+                {
+                    ChargePosting::PostedTurnExhausted
                 }
-            }
+                Err(error) => return Err(error),
+            };
+            terminal.hook_output = usage.charge;
+        }
+        if terminal.event.is_ok() && !self.release_held(tx).await {
+            return Ok(false);
         }
         Ok(tx.send(terminal).await.is_ok())
+    }
+
+    async fn release_held(&mut self, tx: &mpsc::Sender<SamplingEvent>) -> bool {
+        for item in std::mem::take(&mut self.held) {
+            if tx.send(Ok(item).into()).await.is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) async fn finish_eof(&mut self, tx: &mpsc::Sender<SamplingEvent>) {

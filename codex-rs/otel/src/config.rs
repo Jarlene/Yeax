@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -24,6 +25,7 @@ pub(crate) fn resolve_exporter(exporter: &OtelExporter) -> OtelExporter {
             }
 
             OtelExporter::OtlpHttp {
+                auth: None,
                 endpoint: STATSIG_OTLP_HTTP_ENDPOINT.to_string(),
                 headers: HashMap::from([(
                     STATSIG_API_KEY_HEADER.to_string(),
@@ -57,7 +59,6 @@ pub struct OtelSettings {
     pub environment: String,
     pub service_name: String,
     pub service_version: String,
-    pub codex_home: PathBuf,
     pub exporter: OtelExporter,
     pub trace_exporter: OtelExporter,
     pub metrics_exporter: OtelExporter,
@@ -67,13 +68,16 @@ pub struct OtelSettings {
 }
 
 /// A shared command for explicit OTLP HTTP exporters; never used by built-in analytics.
-/// The command runs from `OtelSettings::codex_home` and prints a JSON object of strings.
+/// The command prints a JSON object of strings.
 /// Its headers override static headers. A failed run suspends exports until recovery.
 #[derive(Clone)]
 pub struct OtelHeadersHelper {
     pub command: String,
+    pub codex_home: PathBuf,
+    /// A managed executable runs directly from its parent directory. User commands run from Codex home.
+    pub managed: bool,
     pub refresh_interval: Duration,
-    /// Exporters set by admin requirements ignore the headers helper.
+    /// Signals whose exporter is authorized to receive this helper's headers.
     pub apply_to_logs: bool,
     pub apply_to_traces: bool,
     pub apply_to_metrics: bool,
@@ -124,6 +128,8 @@ pub enum OtelExporter {
         tls: Option<OtelTlsConfig>,
     },
     OtlpHttp {
+        /// Set only for an explicitly selected gateway signal.
+        auth: Option<Arc<crate::GatewayAuth>>,
         endpoint: String,
         headers: HashMap<String, String>,
         protocol: OtelHttpProtocol,

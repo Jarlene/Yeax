@@ -10,6 +10,7 @@ use codex_attachment_store::ImageMetadata;
 use codex_attachment_store::InlineAttachmentStore;
 use codex_attachment_store::ResolveFuture;
 use codex_attachment_store::ResolveRequest;
+use codex_attachment_store::UploadContent;
 use codex_attachment_store::UploadFuture;
 use codex_attachment_store::UploadRequest;
 use codex_attachment_store::UploadResult;
@@ -25,15 +26,16 @@ pub(super) struct TestAudioDurationStore {
     pub(super) tool_uploads: Mutex<Vec<UploadRequest>>,
     pub(super) tool_file_expired: AtomicBool,
     pub(super) tool_duration_reads: AtomicUsize,
+    pub(super) tool_duration_ms: Option<u64>,
 }
 
 impl AttachmentStore for TestAudioDurationStore {
     fn upload(&self, request: UploadRequest) -> UploadFuture<'_> {
-        if request
-            .tags
-            .get("usage")
-            .is_some_and(|usage| usage == "tool_audio")
-        {
+        let is_tool_audio = match &request.content {
+            UploadContent::Image { .. } => false,
+            UploadContent::ToolAudio { .. } => true,
+        };
+        if is_tool_audio {
             self.tool_uploads
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -63,7 +65,7 @@ impl AttachmentStore for TestAudioDurationStore {
                 "file_tool_audio" => {
                     self.tool_duration_reads.fetch_add(1, Ordering::SeqCst);
                     Some(FormatSpecificMetadata::Audio(AudioMetadata {
-                        duration_ms: Some(500),
+                        duration_ms: Some(self.tool_duration_ms.unwrap_or(500)),
                     }))
                 }
                 "file_audio_1" | "file_audio_7" if self.measure_short_clips => {

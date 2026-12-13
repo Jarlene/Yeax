@@ -1,17 +1,30 @@
 //! Bind filesystem and network inputs for sandbox preparation on the execution host.
 
 use crate::SandboxExecRequest;
+use crate::SandboxIntegrityRequest;
 use crate::SandboxType;
-use std::ffi::OsStr;
-use std::ffi::OsString;
+use crate::SpawnOptions;
+use crate::SpawnRequest;
+use crate::WindowsSandboxSpawnRequest;
+use crate::spawn::spawn_process;
+use crate::windows::WindowsSessionPolicy;
+use anyhow::Context;
+use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::sandbox::SandboxOverride;
+use codex_utils_pty::SpawnedProcess;
+use lru::LruCache;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::io;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
-#[cfg(any(not(target_os = "linux"), test))]
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
@@ -29,14 +42,172 @@ use codex_utils_path_uri::PathUri;
 #[must_use]
 pub struct WrappedSandboxCommand {
     pub(super) request: SandboxExecRequest,
-    // UTF-8 argv cannot represent every native executable path.
-    pub(super) native_program: Option<OsString>,
+    pub(super) inner_arg_count: usize,
+    pub(super) windows_session: Option<Box<WindowsSessionPolicy>>,
 }
 
 impl WrappedSandboxCommand {
-    /// Return the request with UTF-8 argv for callers that spawn the command themselves.
-    pub fn into_command_request(self) -> SandboxExecRequest {
-        self.request
+    /// Prepare a native command with the executor's validated working directory and child environment.
+    pub fn native(
+        argv: Vec<String>,
+        cwd: PathUri,
+        env: HashMap<String, String>,
+        arg0: Option<String>,
+    ) -> io::Result<Self> {
+        if argv.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "argv must not be empty",
+            ));
+        }
+        Ok(Self {
+            inner_arg_count: argv.len(),
+            request: SandboxExecRequest {
+                sandbox_override: SandboxOverride::NoOverride,
+                command: argv,
+                native_program: None,
+                attached_fds: Vec::new(),
+                sandbox_policy_cwd: cwd.clone(),
+                cwd,
+                env,
+                network: None,
+                network_environment_id: None,
+                sandbox: SandboxType::None,
+                windows_sandbox_level: WindowsSandboxLevel::Disabled,
+                permission_profile: PermissionProfile::Disabled,
+                arg0,
+            },
+            windows_session: None,
+        })
+    }
+
+    /// The backend that will enforce this launch.
+    pub fn backend(&self) -> SandboxType {
+        self.request.sandbox
+    }
+
+    /// Inspect launch dependencies with the controller's approval observation.
+    pub fn integrity_request(
+        &self,
+        sandbox_override: SandboxOverride,
+    ) -> SandboxIntegrityRequest<'_> {
+        let mut facts = SandboxIntegrityRequest::from(&self.request);
+        facts.sandbox_override = sandbox_override;
+        facts
+    }
+
+    /// Check whether a snapshot can capture this shell invocation inside the prepared launcher.
+    pub fn supports_shell_snapshot(&self, expected: &[String]) -> bool {
+        self.shell_script_index(expected).is_some()
+    }
+
+    fn shell_script_index(&self, expected: &[String]) -> Option<usize> {
+        match self.request.sandbox {
+            SandboxType::None | SandboxType::MacosSeatbelt | SandboxType::LinuxSeccomp => {}
+            // Windows either needs a native session or encodes its workload in the environment.
+            SandboxType::WindowsRestrictedToken | SandboxType::WindowsMxc => return None,
+        }
+        // An argv[0] helper may precede the shell inside the sandbox. Only the submitted
+        // invocation can match, never a suffix reaching into the enclosing sandbox launcher.
+        if expected.len() < 3 || expected.len() > self.inner_arg_count {
+            return None;
+        }
+        let prefix_len = self.request.command.strip_suffix(expected)?.len();
+        self.request.cwd.to_abs_path().ok()?;
+        Some(prefix_len + 2)
+    }
+
+    /// Build a capture command by replacing only the matched shell script.
+    pub fn shell_snapshot_capture_command(
+        &self,
+        expected: &[String],
+        script: &str,
+    ) -> Option<Command> {
+        let index = self.shell_script_index(expected)?;
+        let request = &self.request;
+        let (program, _) = request.program_and_args()?;
+        let mut command = Command::new(program);
+        #[cfg(unix)]
+        codex_utils_pty::attach_fds(&mut command, &request.attached_fds);
+        command
+            .args(&request.command[1..index])
+            .arg(script)
+            .args(&request.command[index + 1..])
+            .current_dir(request.cwd.to_abs_path().ok()?)
+            .env_clear()
+            .envs(&request.env);
+        #[cfg(unix)]
+        if let Some(arg0) = &request.arg0 {
+            use std::os::unix::process::CommandExt;
+            command.arg0(arg0);
+        }
+        Some(command)
+    }
+
+    /// Borrow the matched shell's flag, script, and environment for snapshot replay.
+    pub fn shell_snapshot_replay_mut(
+        &mut self,
+        expected: &[String],
+    ) -> Option<(&mut String, &mut String, &mut HashMap<String, String>)> {
+        let index = self.shell_script_index(expected)?;
+        let [flag, script] = self.request.command[index - 1..].first_chunk_mut()?;
+        Some((flag, script, &mut self.request.env))
+    }
+
+    /// Spawn the command in its prepared sandbox.
+    pub async fn spawn(self, options: SpawnOptions<'_>) -> anyhow::Result<SpawnedProcess> {
+        let request = self.request;
+        let windows_sandbox =
+            self.windows_session
+                .as_deref()
+                .map(|session| WindowsSandboxSpawnRequest {
+                    permission_profile: &request.permission_profile,
+                    workspace_roots: &session.workspace_roots,
+                    windows_sandbox_level: request.windows_sandbox_level,
+                    proxy_enforced: session.proxy_enforced,
+                    #[cfg(windows)]
+                    network_proxy_restricting_sid: session.restricting_sid.as_deref(),
+                    #[cfg(not(windows))]
+                    network_proxy_restricting_sid: None,
+                    proxy_settings_mode: session.proxy_settings_mode,
+                    filesystem_overrides: session.filesystem_overrides.as_ref(),
+                });
+        let cwd = request.cwd.to_abs_path().context("invalid process cwd")?;
+        let (program, args) = request
+            .program_and_args()
+            .context("missing program for process spawn")?;
+        let mut attachments;
+        let inherited_fds = if !request.attached_fds.is_empty() {
+            attachments = options.inherited_fds.as_slice().to_vec();
+            attachments.extend_from_slice(&request.attached_fds);
+            codex_utils_pty::ChildFds::Attached(&attachments)
+        } else {
+            options.inherited_fds
+        };
+        spawn_process(SpawnRequest {
+            program,
+            args,
+            cwd: cwd.as_path(),
+            env: &request.env,
+            arg0: &request.arg0,
+            sandbox: request.sandbox,
+            windows_sandbox,
+            tty: options.tty,
+            stdin_open: options.stdin_open,
+            inherited_fds,
+        })
+        .await
+    }
+
+    /// Return the request for a caller that supplies its own process launcher.
+    pub fn into_command_request(self) -> io::Result<SandboxExecRequest> {
+        if self.windows_session.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a native Windows sandbox requires its session launcher",
+            ));
+        }
+        Ok(self.request)
     }
 
     /// Return a configured process command when argv carries all required sandbox enforcement.
@@ -48,16 +219,14 @@ impl WrappedSandboxCommand {
                 "a native Windows sandbox requires its session launcher",
             ));
         }
-        let (program, args) = request.command.split_first().ok_or_else(|| {
+        let (program, args) = request.program_and_args().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "sandbox command is empty")
         })?;
-        let mut command = Command::new(
-            self.native_program
-                .as_deref()
-                .unwrap_or_else(|| OsStr::new(program)),
-        );
+        let mut command = Command::new(program);
         #[cfg(unix)]
-        if let Some(arg0) = request.arg0 {
+        codex_utils_pty::attach_fds(&mut command, &request.attached_fds);
+        #[cfg(unix)]
+        if let Some(arg0) = &request.arg0 {
             use std::os::unix::process::CommandExt;
             command.arg0(arg0);
         }
@@ -71,19 +240,75 @@ impl WrappedSandboxCommand {
 }
 
 #[derive(Clone, Default)]
-pub(super) enum SandboxOperation {
+pub(crate) enum SandboxOperation {
     #[default]
     Command,
     #[cfg(target_os = "macos")]
     InheritedTerminal {
         allow_unix_sockets: Vec<AbsolutePathBuf>,
     },
-    FileSystemHelper,
+    FileSystemHelper(Arc<Mutex<HelperPolicyCache>>),
 }
+
+type HelperPolicyCache = LruCache<HelperPolicyKey, FileSystemSandboxPolicy>;
+
+/// Only the lexical expansion is reusable. Environment binding, runtime grants,
+/// aliases and platform enforcement must see the current executor on every request.
+#[derive(Eq)]
+pub(crate) struct HelperPolicyKey {
+    source: FileSystemSandboxPolicy,
+    roots: Vec<AbsolutePathBuf>,
+}
+
+impl PartialEq for HelperPolicyKey {
+    fn eq(&self, other: &Self) -> bool {
+        // PathUri equality folds Windows case. Preserve the exact spelling for
+        // case-sensitive directories and for validation of incoming path URIs.
+        self.source == other.source
+            && self
+                .roots
+                .iter()
+                .map(|p| p.as_os_str())
+                .eq(other.roots.iter().map(|p| p.as_os_str()))
+            && self
+                .source
+                .entries
+                .iter()
+                .zip(&other.source.entries)
+                .all(|(a, b)| match (&a.path, &b.path) {
+                    (FileSystemPath::Path { path: a }, FileSystemPath::Path { path: b }) => {
+                        a.encoded_path() == b.encoded_path()
+                    }
+                    _ => true,
+                })
+    }
+}
+
+impl Hash for HelperPolicyKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.source.hash(state);
+        // Match the spelling-sensitive comparisons in PartialEq.
+        for entry in &self.source.entries {
+            if let FileSystemPath::Path { path } = &entry.path {
+                path.encoded_path().hash(state);
+            }
+        }
+        self.roots.len().hash(state);
+        for root in &self.roots {
+            root.as_os_str().hash(state);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use crate::linux_policy::LinuxBinding;
+#[cfg(not(unix))]
+pub(crate) type LinuxBinding = ();
 
 /// The authorized profile, resolved on the host that will enforce it.
 #[derive(Debug)]
 pub(super) struct PreparedLaunchPolicy {
+    pub(super) linux_binding: Option<LinuxBinding>,
     pub(super) permissions: PermissionProfile,
     #[cfg(windows)]
     pub(super) workspace_roots: Vec<AbsolutePathBuf>,
@@ -92,13 +317,36 @@ pub(super) struct PreparedLaunchPolicy {
 impl PreparedLaunchPolicy {
     /// An empty workspace list stays empty, even when the policy contains `:workspace_roots`.
     pub(super) fn resolve(
-        permissions: PermissionProfile,
-        policy_cwd: &PathUri,
-        roots: Option<&[PathUri]>,
-        runtime_readable_paths: &[AbsolutePathBuf],
+        mut permissions: PermissionProfile,
+        request: &crate::SandboxTransformRequest<'_>,
         operation: &SandboxOperation,
+        runtime_readable_paths: &[AbsolutePathBuf],
     ) -> io::Result<Self> {
-        let is_file_system_helper = matches!(operation, SandboxOperation::FileSystemHelper);
+        let is_file_system_helper = matches!(operation, SandboxOperation::FileSystemHelper(_));
+        let policy_cwd = request.sandbox_policy_cwd;
+        let roots = request.workspace_roots;
+        #[cfg(unix)]
+        let linux = match request.selection {
+            crate::SandboxSelection::Explicit(backend) => backend == SandboxType::LinuxSeccomp,
+            crate::SandboxSelection::Platform { .. } => cfg!(target_os = "linux"),
+        };
+        let bind =
+            |_entries: &mut Vec<FileSystemSandboxEntry>| -> io::Result<Option<LinuxBinding>> {
+                #[cfg(unix)]
+                if linux {
+                    return crate::linux_policy::bind_linux_policy_environment(
+                        _entries,
+                        &request.command.cwd,
+                        &request.command.env,
+                        policy_cwd,
+                        crate::linux::uses_legacy_landlock(
+                            request.use_legacy_landlock,
+                            request.network.enforce_managed_network,
+                        ),
+                    );
+                }
+                Ok(None)
+            };
         let Some(roots) = roots else {
             if is_file_system_helper || !runtime_readable_paths.is_empty() {
                 return Err(io::Error::new(
@@ -106,7 +354,18 @@ impl PreparedLaunchPolicy {
                     "runtime read access requires explicit workspace roots",
                 ));
             }
+            let linux_binding = match &mut permissions {
+                PermissionProfile::Managed {
+                    file_system:
+                        codex_protocol::models::ManagedFileSystemPermissions::Restricted {
+                            entries, ..
+                        },
+                    ..
+                } => bind(entries)?,
+                _ => None,
+            };
             return Ok(Self {
+                linux_binding,
                 permissions,
                 #[cfg(windows)]
                 workspace_roots: Vec::new(),
@@ -118,13 +377,29 @@ impl PreparedLaunchPolicy {
             .map(|root| native_path(root, "sandbox workspace root"))
             .collect::<io::Result<Vec<_>>>()?;
         let (file_system, network) = permissions.to_runtime_permissions();
-        for entry in &file_system.entries {
-            if let FileSystemPath::Path { path } = &entry.path {
-                native_path(path, "sandbox permission path")?;
+        let expand = |policy: FileSystemSandboxPolicy| -> io::Result<FileSystemSandboxPolicy> {
+            for entry in &policy.entries {
+                if let FileSystemPath::Path { path } = &entry.path {
+                    native_path(path, "sandbox permission path")?;
+                }
             }
-        }
-        let mut file_system =
-            file_system.materialize_project_roots_with_workspace_roots(&workspace_roots);
+            Ok(policy.materialize_project_roots_with_workspace_roots(&workspace_roots))
+        };
+        let mut file_system = if let SandboxOperation::FileSystemHelper(cache) = operation {
+            let key = HelperPolicyKey {
+                source: file_system,
+                roots: workspace_roots.clone(),
+            };
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_get_or_insert_with_key(key, |key| expand(key.source.clone()))?
+                .clone()
+        } else {
+            expand(file_system)?
+        };
+        // Freeze the materialized rules before testing whether trusted helper paths need a read grant.
+        let linux_binding = bind(&mut file_system.entries)?;
         let permissions = if is_file_system_helper {
             tracing::Span::current().record("permission_entries", file_system.entries.len());
             if !file_system.has_full_disk_read_access() {
@@ -167,6 +442,7 @@ impl PreparedLaunchPolicy {
             )
         };
         Ok(Self {
+            linux_binding,
             permissions,
             #[cfg(windows)]
             workspace_roots,
@@ -208,6 +484,8 @@ fn bind_windows_cwd_relative_deny_read_globs(
 fn normalize_helper_policy_root_aliases(
     file_system: &mut FileSystemSandboxPolicy,
 ) -> io::Result<()> {
+    #[cfg(windows)]
+    let started = std::time::Instant::now();
     for entry in &mut file_system.entries {
         if let FileSystemPath::Path { path } = &mut entry.path
             && let Ok(native) = path.to_abs_path()
@@ -221,6 +499,11 @@ fn normalize_helper_policy_root_aliases(
             *path = normalized.into();
         }
     }
+    #[cfg(windows)]
+    tracing::debug!(
+        alias_ms = started.elapsed().as_millis(),
+        "normalized filesystem helper policy roots"
+    );
     Ok(())
 }
 

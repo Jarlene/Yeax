@@ -33,6 +33,7 @@ use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::HistoryToolMessages;
 use codex_protocol::openai_models::NotesToolMessages;
 use codex_protocol::openai_models::ToolMessage;
+use codex_tools::CodeModeToolResult;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
@@ -48,11 +49,11 @@ use serde_json::json;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-pub(crate) type Executor = Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>;
+pub(crate) type Executor = Arc<dyn ToolExecutor>;
 
 // Keep the catalog key, tool name, request type and HTTP route in one registration.
 macro_rules! register_tools {
-    ($( $catalog:ident: $register:ident($messages:ty) => $namespace:ident {
+    ($( $catalog:ident: $messages:ty => $namespace:ident {
         $( $name:ident: $request:ty $( [parallel = $parallel:literal] )? ),+ $(,)?
     } ),+ $(,)?) => {
         $($(impl Request for $request {
@@ -61,22 +62,6 @@ macro_rules! register_tools {
             $(const PARALLEL: bool = $parallel;)?
         })+)+
 
-        $(pub(crate) fn $register<B>(backend: Option<&B>, step: Option<&ExtensionData>) -> Vec<Executor>
-        where
-            $(B: Handle<$request>,)+
-        {
-            let Some(backend) = backend else { return Vec::new() };
-            let $catalog = step.and_then(ExtensionData::get::<$messages>);
-            vec![$(Arc::new(HistoryNotesTool::<$request, B> {
-                request: PhantomData,
-                backend: backend.clone(),
-                spec: tool_spec::<$request, <B as Handle<$request>>::Output>(
-                    $catalog.as_deref().and_then(|messages| messages.namespace_description.as_deref()),
-                    $catalog.as_deref().and_then(|messages| messages.$name.as_ref()),
-                ),
-            }) as Executor,)+]
-        })+
-
         pub(crate) fn history_notes_tools<B>(
             backend: Option<&B>,
             step: Option<&ExtensionData>,
@@ -84,21 +69,28 @@ macro_rules! register_tools {
         where
             $($(B: Handle<$request>,)+)+
         {
-            let mut tools = Vec::new();
-            $(tools.extend($register(backend, step));)+
-            tools
+            let Some(backend) = backend else { return Vec::new() };
+            $(let $catalog = step.and_then(ExtensionData::get::<$messages>);)+
+            vec![$($(Arc::new(HistoryNotesTool::<$request, B> {
+                request: PhantomData,
+                backend: backend.clone(),
+                spec: tool_spec::<$request, <B as Handle<$request>>::Output>(
+                    $catalog.as_deref().and_then(|messages| messages.namespace_description.as_deref()),
+                    $catalog.as_deref().and_then(|messages| messages.$name.as_ref()),
+                ),
+            }) as Executor,)+)+]
         }
     };
 }
 
 register_tools! {
-    history: history_tools(HistoryToolMessages) => HISTORY {
+    history: HistoryToolMessages => HISTORY {
         list_windows: HistoryListWindows,
         list_items: HistoryListItems,
         read_item: HistoryReadItem,
         search_contents: HistorySearchContents,
     },
-    notes: notes_tools(NotesToolMessages) => NOTES {
+    notes: NotesToolMessages => NOTES {
         list_files_by_prefix: NotesListFilesByPrefix,
         read_file: NotesReadFile,
         search_contents: NotesSearchContents,
@@ -162,7 +154,7 @@ struct HistoryNotesTool<R, B> {
     spec: ToolSpec,
 }
 
-impl<'call, R: Request, B: Handle<R>> ToolExecutor<ToolCall<'call>> for HistoryNotesTool<R, B> {
+impl<R: Request, B: Handle<R>> ToolExecutor for HistoryNotesTool<R, B> {
     fn tool_name(&self) -> ToolName {
         ToolName::namespaced(R::NAMESPACE.name, R::NAME)
     }
@@ -179,10 +171,7 @@ impl<'call, R: Request, B: Handle<R>> ToolExecutor<ToolCall<'call>> for HistoryN
         R::PARALLEL
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
             let input = parse_arguments(call.function_arguments()?)?;
             let response = self
@@ -309,8 +298,10 @@ impl ToolOutput for HistoryNotesToolOutput {
         }
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> Value {
-        Value::String("History tools are unavailable in code mode.".to_string())
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
+        CodeModeToolResult::from(Value::String(
+            "History tools are unavailable in code mode.".to_string(),
+        ))
     }
 }
 

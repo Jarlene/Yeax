@@ -8,12 +8,15 @@ pub(crate) mod host;
 mod registry;
 pub(crate) mod role;
 pub(crate) mod status;
+pub(crate) mod turn_metrics;
 pub(crate) mod types;
 
 pub(crate) use codex_protocol::protocol::AgentStatus;
 pub(crate) use control::LocalAgentControl;
 pub(crate) use host::HostChildExtras;
 pub(crate) use host::create_host_child;
+pub(crate) use history::sanitize_agent_fork_prefix;
+pub(crate) use history::sanitize_referenced_agent_fork;
 pub(crate) use registry::exceeds_thread_spawn_depth_limit;
 pub(crate) use registry::next_thread_spawn_depth;
 pub(crate) use status::agent_status_from_event;

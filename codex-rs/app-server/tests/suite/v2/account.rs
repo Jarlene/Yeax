@@ -234,6 +234,7 @@ async fn assert_account_updated(
     assert_eq!(
         payload,
         AccountUpdatedNotification {
+            reason: None,
             auth_mode,
             plan_type: None,
         }
@@ -1304,11 +1305,14 @@ async fn login_account_api_key_succeeds_and_notifies() -> Result<()> {
     Ok(())
 }
 
-#[test_case("amazonBedrock"; "api_key")]
-#[test_case("amazonBedrockAccessKeys"; "access_keys")]
+#[test_case("amazonBedrock", "amazon-bedrock"; "legacy_api_key")]
+#[test_case("amazonBedrockAccessKeys", "amazon-bedrock"; "legacy_access_keys")]
+#[test_case("amazonBedrock", "amazon-bedrock-runtime"; "runtime_api_key")]
+#[test_case("amazonBedrockAccessKeys", "amazon-bedrock-runtime"; "runtime_access_keys")]
 #[tokio::test]
 async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
     credential_type: &str,
+    provider_id: &str,
 ) -> Result<()> {
     let managed_access_keys = credential_type == "amazonBedrockAccessKeys";
     let codex_home = TempDir::new()?;
@@ -1318,9 +1322,9 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
     std::fs::write(
         &config_path,
         format!(
-            "{original_config}\n[model_providers.amazon-bedrock]\n\
+            "{original_config}\n[model_providers.{provider_id}]\n\
              http_headers = {{ X-Existing = \"preserved\" }}\n\
-             [model_providers.amazon-bedrock.aws]\n\
+             [model_providers.{provider_id}.aws]\n\
              profile = \"stale-profile\"\n\
              region = \"us-east-1\"\n\
              auth_refresh = {{ command = \"aws\" }}\n"
@@ -1335,7 +1339,11 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_FEDERATION_RULE_ID", None),
+            ("OPENAI_IDENTITY_TOKEN_FILE", None),
+        ])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let mut expected_config = read_config_toml(codex_home.path())?;
@@ -1344,17 +1352,17 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
         .expect("config should be a table")
         .insert(
             "model_provider".to_string(),
-            toml::Value::String("amazon-bedrock".to_string()),
+            toml::Value::String(provider_id.to_string()),
         );
-    expected_config["model_providers"]["amazon-bedrock"]["aws"]
+    expected_config["model_providers"][provider_id]["aws"]
         .as_table_mut()
         .expect("AWS configuration should be a table")
         .remove("profile");
     if managed_access_keys {
-        expected_config["model_providers"]["amazon-bedrock"]["aws"]["region"] =
+        expected_config["model_providers"][provider_id]["aws"]["region"] =
             toml::Value::String("us-west-2".to_string());
     }
-    let params = if managed_access_keys {
+    let mut params = if managed_access_keys {
         json!({
             "type": credential_type,
             "accessKeyId": " test-id ",
@@ -1369,6 +1377,9 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
             "region": " us-west-2 ",
         })
     };
+    if provider_id == "amazon-bedrock-runtime" {
+        params["providerId"] = json!(provider_id);
+    }
     let request_id = mcp.send_login_account_request(params).await?;
     let response: JSONRPCResponse = timeout(
         DEFAULT_READ_TIMEOUT,
@@ -1442,6 +1453,8 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
         }
     );
 
+    workspace_switching::assert_single_login_only(&mut mcp, codex_home.path()).await?;
+
     if managed_access_keys {
         let mut expected_logout_config = expected_config;
         let expected_logout_config_root = expected_logout_config
@@ -1449,7 +1462,7 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
             .expect("config should be a table");
         expected_logout_config_root.remove("model_provider");
         expected_logout_config_root.remove("model");
-        expected_logout_config["model_providers"]["amazon-bedrock"]
+        expected_logout_config["model_providers"][provider_id]
             .as_table_mut()
             .expect("Bedrock provider config should be a table")
             .remove("aws");
@@ -1513,24 +1526,10 @@ async fn login_amazon_bedrock_rejects_non_bedrock_provider_override_without_chan
     assert_eq!(load_file_auth(codex_home.path())?, expected_auth);
     assert_eq!(read_config_toml(codex_home.path())?, expected_config);
 
-    let maybe_completed = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/login/completed"),
-    )
-    .await;
-    assert!(
-        maybe_completed.is_err(),
-        "account/login/completed should not be emitted when the provider is overridden"
-    );
-    let maybe_updated = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/updated"),
-    )
-    .await;
-    assert!(
-        maybe_updated.is_err(),
-        "account/updated should not be emitted when the provider is overridden"
-    );
+    mcp.assert_no_notification("account/login/completed", Duration::from_millis(500))
+        .await?;
+    mcp.assert_no_notification("account/updated", Duration::from_millis(500))
+        .await?;
 
     Ok(())
 }
@@ -1920,7 +1919,7 @@ async fn logout_managed_bedrock_preserves_changed_provider_without_experimental_
 }
 
 #[tokio::test]
-async fn managed_bedrock_login_requires_experimental_api() -> Result<()> {
+async fn experimental_login_and_saved_accounts_require_experimental_api() -> Result<()> {
     let codex_home = TempDir::new()?;
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
     let mut mcp = TestAppServer::builder()
@@ -1955,6 +1954,41 @@ async fn managed_bedrock_login_requires_experimental_api() -> Result<()> {
         error.error.message,
         "account/login/start.amazonBedrock requires experimentalApi capability"
     );
+    assert_eq!(load_file_auth(codex_home.path())?, None);
+
+    // The same non-experimental client can still sign in and log out normally.
+    let login_id = mcp
+        .send_login_account_api_key_request("test-api-key")
+        .await?;
+    assert_eq!(
+        mcp.read_response::<LoginAccountResponse>(login_id).await?,
+        LoginAccountResponse::ApiKey {}
+    );
+    let signed_in = load_file_auth(codex_home.path())?;
+    assert!(signed_in.is_some());
+    for (method, params) in [
+        (
+            "accountSession/list",
+            json!({"refreshWorkspaceMetadata": true}),
+        ),
+        ("accountSession/add", json!({"switchToAddedAccount": false})),
+        (
+            "accountSession/switch",
+            json!({"sessionId": "login-a", "accountId": "workspace-a", "allowBrowserLogin": false}),
+        ),
+    ] {
+        let id = mcp.send_request(method, Some(params)).await?;
+        let error = mcp
+            .read_stream_until_error_message(RequestId::Integer(id))
+            .await?;
+        assert_eq!(
+            error.error.message,
+            format!("{method} requires experimentalApi capability")
+        );
+        assert_eq!(load_file_auth(codex_home.path())?, signed_in);
+    }
+    let logout_id = mcp.send_request("account/logout", /*params*/ None).await?;
+    let _: LogoutAccountResponse = mcp.read_response(logout_id).await?;
     assert_eq!(load_file_auth(codex_home.path())?, None);
     Ok(())
 }
@@ -2260,15 +2294,8 @@ async fn login_account_chatgpt_device_code_returns_error_when_disabled() -> Resu
         err.error.message
     );
 
-    let maybe_completed = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/login/completed"),
-    )
-    .await;
-    assert!(
-        maybe_completed.is_err(),
-        "account/login/completed should not be emitted when device code start fails"
-    );
+    mcp.assert_no_notification("account/login/completed", Duration::from_millis(500))
+        .await?;
     assert!(
         !codex_home.path().join("auth.json").exists(),
         "auth.json should not be created when device code start fails"
@@ -2278,6 +2305,20 @@ async fn login_account_chatgpt_device_code_returns_error_when_disabled() -> Resu
 
 #[tokio::test]
 async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()> {
+    assert_device_login(DeviceLoginStorage::Writable).await
+}
+
+#[tokio::test]
+async fn device_code_login_reports_failed_save_with_client_originator() -> Result<()> {
+    assert_device_login(DeviceLoginStorage::BlockSave).await
+}
+
+enum DeviceLoginStorage {
+    Writable,
+    BlockSave,
+}
+
+async fn assert_device_login(storage: DeviceLoginStorage) -> Result<()> {
     let codex_home = TempDir::new()?;
     let mock_server = MockServer::start().await;
     create_config_toml(
@@ -2289,7 +2330,12 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
         },
     )?;
     write_models_cache(codex_home.path()).await?;
-    let collector = super::auth_storage_originator::configure_collector(codex_home.path()).await?;
+    let collector = match storage {
+        DeviceLoginStorage::Writable => None,
+        DeviceLoginStorage::BlockSave => {
+            Some(super::auth_storage_originator::configure_collector(codex_home.path()).await?)
+        }
+    };
 
     mock_device_code_usercode(&mock_server, /*interval_seconds*/ 0).await;
     mock_device_code_token_success(&mock_server).await;
@@ -2320,6 +2366,11 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
     })
     .await?;
 
+    if collector.is_some() {
+        // A successful account switch revokes in-flight exports for the old account.
+        // Exercise attribution on the same async device-login save path without switching.
+        std::fs::create_dir(codex_home.path().join("auth.json"))?;
+    }
     let request_id = mcp.send_login_account_chatgpt_device_code_request().await?;
     let login: LoginAccountResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
@@ -2344,6 +2395,15 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
         bail!("unexpected notification: {parsed:?}");
     };
     assert_eq!(payload.login_id, Some(login_id));
+    if let Some(collector) = collector {
+        assert!(!payload.success);
+        assert!(payload.error.is_some());
+        return super::auth_storage_originator::assert_saved_originators(
+            &collector,
+            &["codex_vscode"],
+        )
+        .await;
+    }
     assert_eq!(payload.success, true);
     assert_eq!(payload.error, None);
 
@@ -2362,7 +2422,6 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
         codex_home.path().join("auth.json").exists(),
         "auth.json should be created when device code login succeeds"
     );
-    super::auth_storage_originator::assert_saved_originators(&collector, &["codex_vscode"]).await?;
     Ok(())
 }
 
@@ -2588,6 +2647,7 @@ async fn login_survives_same_owner_token_refresh(
     assert_eq!(
         updated,
         AccountUpdatedNotification {
+            reason: None,
             auth_mode: Some(AuthMode::Chatgpt),
             plan_type: Some(AccountPlanType::Enterprise),
         }
@@ -2679,15 +2739,8 @@ async fn login_account_chatgpt_device_code_failure_notifies_without_account_upda
         payload.error
     );
 
-    let maybe_updated = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/updated"),
-    )
-    .await;
-    assert!(
-        maybe_updated.is_err(),
-        "account/updated should not be emitted when device code login fails"
-    );
+    mcp.assert_no_notification("account/updated", Duration::from_millis(500))
+        .await?;
     assert!(
         !codex_home.path().join("auth.json").exists(),
         "auth.json should not be created when device code login fails"
@@ -2756,15 +2809,8 @@ async fn login_account_chatgpt_device_code_can_be_cancelled() -> Result<()> {
         "expected a non-empty error on device code cancel"
     );
 
-    let maybe_updated = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/updated"),
-    )
-    .await;
-    assert!(
-        maybe_updated.is_err(),
-        "account/updated should not be emitted when device code login is cancelled"
-    );
+    mcp.assert_no_notification("account/updated", Duration::from_millis(500))
+        .await?;
     assert!(
         !codex_home.path().join("auth.json").exists(),
         "auth.json should not be created when device code login is cancelled"
@@ -2821,15 +2867,8 @@ async fn login_account_chatgpt_start_can_be_cancelled() -> Result<()> {
         "expected a non-empty error on cancel"
     );
 
-    let maybe_updated = timeout(
-        Duration::from_millis(500),
-        mcp.read_stream_until_notification_message("account/updated"),
-    )
-    .await;
-    assert!(
-        maybe_updated.is_err(),
-        "account/updated should not be emitted when login is cancelled"
-    );
+    mcp.assert_no_notification("account/updated", Duration::from_millis(500))
+        .await?;
     Ok(())
 }
 

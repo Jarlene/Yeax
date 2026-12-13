@@ -142,6 +142,15 @@ fn sanitizer_borrows_clean_text_and_removes_control_sequences() {
         ("\x1b[31mbefore", "before"),
         ("before\x1b[31m", "before"),
         ("before\x1b[31", "before"),
+        ("\x1b]8;;https://example.com\x07help\x1b]8;;\x07", "help"),
+        (
+            "\u{9d}8;;https://example.com\u{9c}help\u{9d}8;;\u{9c}",
+            "help",
+        ),
+        (
+            "\u{9b}31mhttps://example.com\u{9b}0m",
+            "https://example.com",
+        ),
         ("\x07[31m", "[31m"),
         ("\x07", ""),
     ] {
@@ -402,6 +411,20 @@ fn spoken_artifacts_link_only_real_workspace_files_and_preserve_existing_urls() 
     assert_eq!(
         ordinary.display_hyperlink_lines(/*width*/ 90)[0].hyperlinks[0].destination,
         "https://example.com"
+    );
+    let report = workspace.path().join("report.md");
+    std::fs::write(&report, "# Report").expect("report file");
+    let linked = AgentMarkdownCell::new_spoken("[Report](report.md)".into(), workspace.path());
+    let expected = url::Url::from_file_path(report.canonicalize().expect("canonical report"))
+        .expect("workspace file URL")
+        .to_string();
+    assert_eq!(
+        linked.display_hyperlink_lines(/*width*/ 90)[0]
+            .hyperlinks
+            .iter()
+            .filter_map(crate::terminal_hyperlinks::TerminalHyperlink::terminal_destination)
+            .collect::<Vec<_>>(),
+        vec![expected],
     );
     let bare = AgentMarkdownCell::new_spoken("src/lib.rs".to_string(), workspace.path());
     assert_eq!(

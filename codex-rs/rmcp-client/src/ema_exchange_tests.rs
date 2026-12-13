@@ -75,7 +75,11 @@ fn token_response() -> Value {
     json!({"access_token":"resource-token","token_type":"Bearer","expires_in":300})
 }
 
-async fn exchange(server: &MockServer, refresh_token: &str) -> Result<EmaAccessToken> {
+async fn exchange(
+    server: &MockServer,
+    refresh_token: &str,
+    scopes: &[String],
+) -> Result<EmaAccessToken> {
     let issuer = format!("{}/idp", server.uri());
     let audience = format!("{}/as", server.uri());
     exchange_id_jag(
@@ -83,14 +87,16 @@ async fn exchange(server: &MockServer, refresh_token: &str) -> Result<EmaAccessT
             idp_client_authentication: EmaClientAuthentication::None,
             resource_client_authentication: EmaClientAuthentication::None,
             resource: &format!("{}/mcp", server.uri()),
-            scopes: &[],
+            scopes,
             mcp_client_id: "mcp-client",
             authorization_server_issuer: &audience,
             authorization_server_token_endpoint: &format!("{audience}/token"),
             idp_token_endpoint: &format!("{issuer}/token"),
             idp_issuer: &issuer,
             idp_client_id: "idp-client",
-            refresh_token: refresh_token.to_string(),
+            subject_token: EmaSubjectToken::RefreshToken(RefreshToken::new(
+                refresh_token.to_string(),
+            )),
             idp_http_client: http_client(),
             resource_http_client: http_client(),
         },
@@ -107,17 +113,37 @@ async fn client_round_trip_preserves_signed_narrowing() -> Result<()> {
     let client = http_client();
     use codex_config::McpEmaTokenEndpointAuthMethod::ClientSecretBasic;
     use codex_config::McpEmaTokenEndpointAuthMethod::ClientSecretPost;
-    for (scopes, echo_scope, refresh_token, idp_method) in [
+    for (scopes, echo_scope, subject_token, subject_type, idp_method) in [
         (
             requested_scopes.as_slice(),
             true,
             "opaque-refresh-token",
+            "refresh_token",
             None,
         ),
-        (&[], true, "opaque-refresh-token", Some(ClientSecretBasic)),
-        (&[], false, "opaque-refresh-token", Some(ClientSecretPost)),
-        (requested_scopes.as_slice(), true, "", None),
-        (requested_scopes.as_slice(), true, " \t", None),
+        (
+            &[],
+            true,
+            "opaque-refresh-token",
+            "refresh_token",
+            Some(ClientSecretBasic),
+        ),
+        (
+            &[],
+            false,
+            "opaque-refresh-token",
+            "refresh_token",
+            Some(ClientSecretPost),
+        ),
+        (&[], true, "test-id-token", "id_token", None),
+        (requested_scopes.as_slice(), true, "", "refresh_token", None),
+        (
+            requested_scopes.as_slice(),
+            true,
+            " \t",
+            "refresh_token",
+            None,
+        ),
     ] {
         let server = MockServer::start().await;
         let issuer = format!("{}/idp", server.uri());
@@ -129,7 +155,7 @@ async fn client_round_trip_preserves_signed_narrowing() -> Result<()> {
                 .expect("ID-JAG response")
                 .remove("scope");
         }
-        let valid = !refresh_token.trim().is_empty();
+        let valid = !subject_token.trim().is_empty();
         for (endpoint, response) in [("/idp/token", jag.clone()), ("/as/token", token_response())] {
             Mock::given(method("POST"))
                 .and(path(endpoint))
@@ -138,7 +164,7 @@ async fn client_round_trip_preserves_signed_narrowing() -> Result<()> {
                 .mount(&server)
                 .await;
         }
-        let expected_subject = refresh_token.to_string();
+        let expected_subject = subject_token.to_string();
         let resource_method = idp_method.map(|method| match method {
             ClientSecretBasic => ClientSecretPost,
             ClientSecretPost => ClientSecretBasic,
@@ -169,7 +195,11 @@ async fn client_round_trip_preserves_signed_narrowing() -> Result<()> {
                 idp_token_endpoint: &format!("{issuer}/token"),
                 idp_issuer: &issuer,
                 idp_client_id: "idp-client",
-                refresh_token: refresh_token.to_string(),
+                subject_token: if subject_type == "id_token" {
+                    EmaSubjectToken::IdToken(subject_token.to_owned())
+                } else {
+                    EmaSubjectToken::RefreshToken(RefreshToken::new(subject_token.to_owned()))
+                },
                 idp_http_client: Arc::clone(&client),
                 resource_http_client: Arc::clone(&client),
             },
@@ -254,7 +284,7 @@ async fn client_round_trip_preserves_signed_narrowing() -> Result<()> {
                 ("subject_token".to_string(), expected_subject),
                 (
                     "subject_token_type".to_string(),
-                    "urn:ietf:params:oauth:token-type:refresh_token".to_string(),
+                    format!("urn:ietf:params:oauth:token-type:{subject_type}"),
                 ),
                 ("audience".to_string(), audience.clone()),
                 ("resource".to_string(), resource.clone()),
@@ -270,6 +300,67 @@ async fn client_round_trip_preserves_signed_narrowing() -> Result<()> {
                 ),
             ])
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bearer_scopes_are_bounded_by_the_id_jag() -> Result<()> {
+    let requested = ["files.read".to_string(), "files.write".to_string()];
+    for (grant, bearer, allowed) in [
+        (None, None, true),
+        (None, Some("files.read"), false),
+        (Some("files.read"), None, true),
+        (Some("files.read"), Some("files.read"), true),
+        (Some("files.read files.write"), Some("files.read"), true),
+        (Some("files.read"), Some("files.read files.write"), false),
+        (Some("files.read"), Some("files.admin"), false),
+    ] {
+        let server = MockServer::start().await;
+        let mut assertion = claims(
+            &format!("{}/idp", server.uri()),
+            &format!("{}/as", server.uri()),
+            &format!("{}/mcp", server.uri()),
+        );
+        let scopes = if let Some(scope) = grant {
+            assertion["scope"] = json!(scope);
+            requested.as_slice()
+        } else {
+            assertion
+                .as_object_mut()
+                .expect("ID-JAG claims")
+                .remove("scope");
+            &[]
+        };
+        let mut token = token_response();
+        if let Some(scope) = bearer {
+            token["scope"] = json!(scope);
+        }
+        for (endpoint, response) in [
+            ("/idp/token", jag_response(&assertion)),
+            ("/as/token", token),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let result = exchange(&server, "refresh-token", scopes).await;
+        if allowed {
+            assert_eq!(result?.access_token, "resource-token");
+        } else {
+            let error = result.expect_err("resource AS widened the IdP grant");
+            assert_eq!(
+                error.downcast_ref::<EmaError>(),
+                Some(&EmaError::InvalidResponse {
+                    stage: EmaExchangeStage::ResourceAuthorizationServer,
+                    message: "access token scope exceeds ID-JAG scope",
+                }),
+                "grant {grant:?}, bearer {bearer:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -317,7 +408,7 @@ async fn sdk_validation_rejects_unsupported_authorization_before_returning_a_bea
                 .mount(&server)
                 .await;
         }
-        let error = exchange(&server, "refresh-token")
+        let error = exchange(&server, "refresh-token", &[])
             .await
             .expect_err("SDK must reject unsupported authorization");
         assert_eq!(
@@ -420,7 +511,7 @@ async fn provider_errors_preserve_credential_policy_without_reflecting_credentia
                 .expect(1)
                 .mount(&server)
                 .await;
-            let error = exchange(&server, SENTINEL)
+            let error = exchange(&server, SENTINEL, &[])
                 .await
                 .expect_err("provider error should fail");
             let expected = match code {

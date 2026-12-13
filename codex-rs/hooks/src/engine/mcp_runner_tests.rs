@@ -31,8 +31,12 @@ impl HookMcpExecutor for RecordingExecutor {
         async move {
             self.calls.lock().expect("lock calls").push(call);
             Ok(HookMcpOutput {
-                structured_content: None,
-                text: self.output.clone(),
+                result: codex_protocol::mcp::CallToolResult {
+                    content: vec![serde_json::json!({"type":"text","text":self.output.clone()})],
+                    structured_content: None,
+                    meta: None,
+                    is_error: None,
+                },
                 source_tool_namespace: Some("security".into()),
             })
         }
@@ -102,11 +106,14 @@ async fn mcp_tool_results_use_command_hook_output_contract() {
         matcher: None,
         timeout_sec: 30,
         status_message: None,
+        on_failure: Default::default(),
+        include_workspace_roots: false,
         additional_context_limit: Default::default(),
         source_path: test_path_buf("/tmp/hooks.json").abs().into(),
         source: HookSource::User,
         display_order: 0,
         kind: ConfiguredHandlerKind::McpTool {
+            expected_app_connector_id: None,
             server: "security".to_string(),
             tool: "scan".to_string(),
             input: configured_input.clone(),
@@ -135,6 +142,7 @@ async fn mcp_tool_results_use_command_hook_output_contract() {
     assert_eq!(
         *calls.lock().expect("lock calls"),
         vec![HookMcpCall {
+            expected_app_connector_id: None,
             skip_dormant_repl_cleanup: false,
             server: "security".to_string(),
             tool: "scan".to_string(),
