@@ -1,6 +1,9 @@
 //! The Workflows tab lists runs and saved scripts for the displayed conversation.
 use super::*;
+use crate::app::workflows::PhaseSelection;
 use crate::app::workflows::WorkflowCommand;
+use crate::history_cell::HistoryCell;
+use crate::history_cell::WorkflowCard;
 use crate::history_cell::WorkflowCardStore;
 use crate::history_cell::WorkflowHistoryCell;
 
@@ -8,12 +11,12 @@ use crate::history_cell::WorkflowHistoryCell;
 pub(in crate::app::agents_overview_view) struct WorkflowRow {
     slot: usize,
     thread_id: ThreadId,
-    run_id: Option<String>,
+    card: Option<Arc<WorkflowCard>>,
     pub(super) title: String,
     pub(super) status: String,
     pub(in crate::app::agents_overview_view) group: Option<AgentsOverviewGroup>,
     search: String,
-    pub(in crate::app::agents_overview_view) details: Arc<WorkflowHistoryCell>,
+    details: Arc<WorkflowHistoryCell>,
 }
 
 impl AgentsOverviewView {
@@ -36,7 +39,6 @@ impl AgentsOverviewView {
                 let next = usize::MAX / 2 - state.workflow_slots.len();
                 *state.workflow_slots.entry((thread_id, key)).or_insert(next)
             };
-            let now = Instant::now();
             for card in cards {
                 let group = match card.status.as_str() {
                     "active" => AgentsOverviewGroup::Working,
@@ -63,10 +65,10 @@ impl AgentsOverviewView {
                     title.push_str(&format!(" · {}", card.run_id));
                 }
                 rows.push(WorkflowRow {
-                    details: Arc::new(WorkflowHistoryCell::from_card(card, now)),
+                    details: Arc::new(WorkflowHistoryCell::run_summary(card, Instant::now())),
                     slot: slot(Some(card.run_id.clone())),
                     thread_id,
-                    run_id: Some(card.run_id.clone()),
+                    card: Some(Arc::new(card.clone())),
                     search: format!(
                         "workflow {title} {} {} {}",
                         card.run_id, card.objective, card.status
@@ -84,7 +86,7 @@ impl AgentsOverviewView {
                     )),
                     slot: slot(None),
                     thread_id,
-                    run_id: None,
+                    card: None,
                     title: format!("Browse workflows ({})", store.names.len()),
                     status: String::new(),
                     group: None,
@@ -146,6 +148,100 @@ impl AgentsOverviewView {
             .collect()
     }
 
+    pub(in crate::app::agents_overview_view) fn render_workflow_details(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+    ) -> bool {
+        let Some(row) = self.workflow_row(self.selected) else {
+            return false;
+        };
+        let mut lines = Vec::new();
+        if let Some(card) = &row.card {
+            let state = self.state();
+            let focus = state
+                .workflow_focus
+                .as_ref()
+                .filter(|(slot, _)| *slot == row.slot);
+            let default = PhaseSelection::default();
+            let selection = focus.map_or(&default, |(_, selection)| selection);
+            lines.push(Line::from("Workflow details".bold()));
+            lines.push(
+                Line::from(if focus.is_some() {
+                    "↑↓ phase · Pg↑↓ agent · ← runs"
+                } else {
+                    "→ select phase · Enter open run"
+                })
+                .dim(),
+            );
+            lines.extend(selection.lines(card, usize::from(area.height).saturating_sub(2)));
+        } else {
+            lines.push(Line::from("Saved workflows".bold()));
+            lines.push(Line::default());
+        }
+        if lines.len() < usize::from(area.height) {
+            lines.extend(row.details.display_lines(area.width));
+        }
+        Paragraph::new(lines).render(area, buf);
+        true
+    }
+
+    pub(super) fn workflow_detail_key(
+        &self,
+        state: &mut AgentsOverviewViewState,
+        key: KeyEvent,
+    ) -> bool {
+        let Some(card) = self
+            .workflow_row(self.selected)
+            .and_then(|row| row.card.as_deref())
+        else {
+            state.workflow_focus = None;
+            return false;
+        };
+        if state.task_actions_blocked() || !state.details_visible || !key.modifiers.is_empty() {
+            state.workflow_focus = None;
+            return false;
+        }
+        if key.code == KeyCode::Right {
+            state
+                .workflow_focus
+                .get_or_insert_with(|| (self.selected, PhaseSelection::default()));
+            return true;
+        }
+        let Some((_, selection)) = state
+            .workflow_focus
+            .as_mut()
+            .filter(|(slot, _)| *slot == self.selected)
+        else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Left | KeyCode::Esc => {
+                state.workflow_focus = None;
+                true
+            }
+            KeyCode::Enter => {
+                if let Some(id) = selection.thread(card) {
+                    if !self.hosted_in_dock {
+                        state.completion = Some(ViewCompletion::Accepted);
+                    }
+                    self.app_event_tx.send(AppEvent::SelectAgentThread(id));
+                }
+                true
+            }
+            KeyCode::Tab => {
+                state.workflow_focus = None;
+                false
+            }
+            code if selection.navigate(card, code) => true,
+            KeyCode::PageUp | KeyCode::PageDown => true,
+            _ => {
+                state.workflow_focus = None;
+                false
+            }
+        }
+    }
+
     pub(in crate::app::agents_overview_view) fn activate_workflow(&self) -> bool {
         let Some(row) = self.workflow_row(self.selected) else {
             return false;
@@ -157,10 +253,9 @@ impl AgentsOverviewView {
         state.finish_search();
         self.app_event_tx.send(AppEvent::WorkflowCommand {
             thread_id: row.thread_id,
-            command: row
-                .run_id
-                .clone()
-                .map_or(WorkflowCommand::Catalog, WorkflowCommand::Detail),
+            command: row.card.as_ref().map_or(WorkflowCommand::Catalog, |card| {
+                WorkflowCommand::Detail(card.run_id.clone())
+            }),
         });
         true
     }

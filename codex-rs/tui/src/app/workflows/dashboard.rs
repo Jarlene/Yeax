@@ -32,11 +32,9 @@ pub(super) struct Dashboard {
     selected: usize,
     selected_run: Option<String>,
     selected_name: Option<String>,
-    pinned_at: Option<String>,
     last_click: Option<(String, Instant)>,
     detail: Option<String>,
-    phase: Option<String>,
-    agent: Option<String>,
+    selection: PhaseSelection,
     done: bool,
     area: Cell<Rect>,
 }
@@ -102,6 +100,94 @@ fn agent_index(selected: Option<&str>, agents: &[&WorkflowAgentInfo]) -> usize {
         .min(agents.len().saturating_sub(1))
 }
 
+#[derive(Default)]
+pub(in crate::app) struct PhaseSelection {
+    phase: Option<String>,
+    agent: Option<String>,
+}
+
+fn phase_height(height: usize, phases: usize, agents: usize) -> usize {
+    phases.min(height.saturating_sub(agents.clamp(1, 3).min(height / 2)))
+}
+
+impl PhaseSelection {
+    pub(in crate::app) fn navigate(&mut self, card: &WorkflowCard, key: KeyCode) -> bool {
+        let (titles, selected, agents) = roster(card, self.phase.as_deref());
+        match key {
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
+                let next = if matches!(key, KeyCode::Up | KeyCode::Char('k')) {
+                    selected.saturating_sub(1)
+                } else {
+                    (selected + 1).min(titles.len() - 1)
+                };
+                self.phase = Some(titles[next].to_owned());
+                self.agent = None;
+            }
+            KeyCode::Home => *self = Self::default(),
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Tab | KeyCode::BackTab
+                if !agents.is_empty() =>
+            {
+                let i = agent_index(self.agent.as_deref(), &agents);
+                let next = if matches!(key, KeyCode::Tab | KeyCode::PageDown) {
+                    (i + 1) % agents.len()
+                } else {
+                    (i + agents.len() - 1) % agents.len()
+                };
+                self.agent = Some(agents[next].agent_id.clone());
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(in crate::app) fn thread(&self, card: &WorkflowCard) -> Option<ThreadId> {
+        let (_, _, agents) = roster(card, self.phase.as_deref());
+        ThreadId::from_string(
+            &agents
+                .get(agent_index(self.agent.as_deref(), &agents))?
+                .agent_id,
+        )
+        .ok()
+    }
+
+    pub(in crate::app) fn lines(&self, card: &WorkflowCard, height: usize) -> Vec<Line<'static>> {
+        let (titles, selected, agents) = roster(card, self.phase.as_deref());
+        let count = phase_height(height, titles.len(), agents.len());
+        let phases = titles.iter().enumerate().map(|(index, &title)| {
+            let state = card
+                .phases
+                .iter()
+                .find(|p| p.title == title)
+                .map(|p| p.state.as_str());
+            let total = if index == 0 {
+                card.agents.len()
+            } else {
+                card.agents
+                    .iter()
+                    .filter(|a| a.phase.as_deref() == Some(title))
+                    .count()
+            };
+            let mut line = Line::from(format!("{title} ({total})"));
+            if let Some(state) = state {
+                line.push_span(format!(" · {state}").dim());
+            }
+            line
+        });
+        let mut lines = selected_rows(phases, selected, count);
+        if agents.is_empty() && count < height {
+            lines.push(Line::from("  No subagents").dim());
+        }
+        lines.extend(selected_rows(
+            agents
+                .iter()
+                .map(|agent| crate::history_cell::workflow_agent_row(agent).line),
+            agent_index(self.agent.as_deref(), &agents),
+            height - count,
+        ));
+        lines
+    }
+}
+
 impl Dashboard {
     pub(super) fn new(
         thread_id: ThreadId,
@@ -124,15 +210,13 @@ impl Dashboard {
             selected_run,
             selected_name,
             last_click: None,
-            pinned_at: None,
             thread_id,
             tx,
             cards,
             names,
             selected: 0,
             detail,
-            phase: None,
-            agent: None,
+            selection: PhaseSelection::default(),
             done: false,
             area: Cell::default(),
         }
@@ -172,12 +256,6 @@ impl Dashboard {
                     .map(|index| cards.len() + index)
             })
             .unwrap_or_default()
-    }
-
-    fn pinned_phase(&self, card: &WorkflowCard) -> Option<&str> {
-        (self.pinned_at == card.phase)
-            .then_some(self.phase.as_deref())
-            .flatten()
     }
 
     fn lines(&self, height: usize) -> Vec<Line<'static>> {
@@ -243,22 +321,6 @@ impl Dashboard {
             .bold(),
         );
         lines.push(Line::from(card.objective.clone()).dim());
-        let (titles, selected, agents) = roster(card, self.pinned_phase(card));
-        let title = titles[selected];
-        let state = card
-            .phases
-            .iter()
-            .find(|p| p.title == title)
-            .map_or("", |p| p.state.as_str());
-        lines.push(
-            Line::from(format!(
-                "Phase {}/{} · {title} {state} · {} agents",
-                selected + 1,
-                titles.len(),
-                agents.len()
-            ))
-            .cyan(),
-        );
         let message = card
             .pause_message
             .as_ref()
@@ -267,15 +329,9 @@ impl Dashboard {
         if let Some(message) = message {
             lines.push(Line::from(message.clone()));
         }
-        let rows = agents
-            .iter()
-            .map(|agent| crate::history_cell::workflow_agent_row(agent).line);
-        let capacity = height.saturating_sub(lines.len() + 2);
-        lines.extend(selected_rows(
-            rows,
-            agent_index(self.agent.as_deref(), &agents),
-            capacity,
-        ));
+        let capacity =
+            height.saturating_sub(lines.len() + 1 + usize::from(card.status == "budget_limited"));
+        lines.extend(self.selection.lines(card, capacity));
         let mut controls = vec![
             "← runs",
             "↑↓ phase",
@@ -351,32 +407,59 @@ impl BottomPaneView for Dashboard {
         let row = usize::from(event.row - area.top());
         let height = usize::from(area.height);
         let key = match event.kind {
-            MouseEventKind::ScrollUp if self.detail.is_some() && row > 2 => KeyCode::PageUp,
-            MouseEventKind::ScrollDown if self.detail.is_some() && row > 2 => KeyCode::PageDown,
-            MouseEventKind::ScrollUp => KeyCode::Up,
-            MouseEventKind::ScrollDown => KeyCode::Down,
-            MouseEventKind::Down(MouseButton::Left) => {
+            MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::Down(MouseButton::Left) => {
                 let cards = self.cards.borrow();
+                let scroll = match event.kind {
+                    MouseEventKind::ScrollUp => Some(KeyCode::Up),
+                    MouseEventKind::ScrollDown => Some(KeyCode::Down),
+                    _ => None,
+                };
                 if let Some(card) = cards
                     .iter()
                     .find(|c| Some(&c.run_id) == self.detail.as_ref())
                 {
-                    let (_, _, agents) = roster(card, self.pinned_phase(card));
-                    let top = 3 + usize::from(
+                    let top = 2 + usize::from(
                         card.pause_message.is_some()
                             || card.result_summary.is_some()
                             || card.last_event_detail.is_some(),
                     );
-                    if row < top {
+                    let capacity = height
+                        .saturating_sub(top + 1 + usize::from(card.status == "budget_limited"));
+                    let (titles, selected, agents) = roster(card, self.selection.phase.as_deref());
+                    let count = phase_height(capacity, titles.len(), agents.len());
+                    if let Some(direction) = scroll {
+                        let key = if row < top + count {
+                            direction
+                        } else if direction == KeyCode::Up {
+                            KeyCode::PageUp
+                        } else {
+                            KeyCode::PageDown
+                        };
+                        self.selection.navigate(card, key);
                         return true;
                     }
-                    let selected = agent_index(self.agent.as_deref(), &agents);
-                    let i =
-                        (selected + 1).saturating_sub(height.saturating_sub(top + 2)) + row - top;
-                    if i >= agents.len() || row >= height.saturating_sub(2) {
+                    if row < top || row >= top + capacity {
                         return true;
                     }
-                    self.agent = Some(agents[i].agent_id.clone());
+                    if row < top + count {
+                        let index = (selected + 1).saturating_sub(count) + (row - top);
+                        self.selection.phase = Some(titles[index].to_owned());
+                        self.selection.agent = None;
+                        return true;
+                    }
+                    let selected = agent_index(self.selection.agent.as_deref(), &agents);
+                    let index =
+                        (selected + 1).saturating_sub(capacity - count) + (row - top - count);
+                    let Some(agent) = agents.get(index) else {
+                        return true;
+                    };
+                    self.selection.agent = Some(agent.agent_id.clone());
+                } else if let Some(direction) = scroll {
+                    drop(cards);
+                    self.handle_key_event(direction.into());
+                    return true;
                 } else {
                     if row == 0 || row >= height.saturating_sub(1) {
                         return true;
@@ -480,7 +563,10 @@ impl BottomPaneView for Dashboard {
             }
             return;
         };
-        let (titles, selected, agents) = roster(card, self.pinned_phase(card));
+        if !(key.code == KeyCode::Tab && cards.len() > 1) && self.selection.navigate(card, key.code)
+        {
+            return;
+        }
         let run_id = Some(card.run_id.clone());
         let command = match key.code {
             KeyCode::Left | KeyCode::Tab if key.code == KeyCode::Left || cards.len() > 1 => {
@@ -491,42 +577,11 @@ impl BottomPaneView for Dashboard {
                 self.selected_run = Some(card.run_id.clone());
                 self.selected_name = None;
                 self.detail = None;
-                self.phase = None;
-                self.agent = None;
-                return;
-            }
-            _ if up || down => {
-                let next = if up {
-                    selected.saturating_sub(1)
-                } else {
-                    (selected + 1).min(titles.len() - 1)
-                };
-                self.pinned_at = card.phase.clone();
-                self.phase = Some(titles[next].to_owned());
-                self.agent = None;
-                return;
-            }
-            KeyCode::Home => {
-                self.phase = None;
-                self.agent = None;
-                return;
-            }
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::PageUp | KeyCode::PageDown
-                if !agents.is_empty() =>
-            {
-                let i = agent_index(self.agent.as_deref(), &agents);
-                let next = if matches!(key.code, KeyCode::Tab | KeyCode::PageDown) {
-                    (i + 1) % agents.len()
-                } else {
-                    (i + agents.len() - 1) % agents.len()
-                };
-                self.agent = Some(agents[next].agent_id.clone());
+                self.selection = PhaseSelection::default();
                 return;
             }
             KeyCode::Enter | KeyCode::Char('o' | 'v') => {
-                if let Some(agent) = agents.get(agent_index(self.agent.as_deref(), &agents))
-                    && let Ok(id) = ThreadId::from_string(&agent.agent_id)
-                {
+                if let Some(id) = self.selection.thread(card) {
                     if key.code == KeyCode::Char('v') {
                         self.tx.send(AppEvent::WorkflowAgentTranscript {
                             thread_id: self.thread_id,
@@ -626,6 +681,17 @@ mod tests {
         assert!(render(&dashboard).contains("● review-child  Running · test-model · 17 tokens"));
         assert!(!render(&dashboard).contains("plan-child"));
         assert!(render(&dashboard).contains("ctx 30/100 (30%) · Reading"));
+        assert!(render(&dashboard).contains("All phases (2)"));
+        assert!(render(&dashboard).contains("plan (1)"));
+        assert!(render(&dashboard).contains("› review (1)"));
+        dashboard.handle_key_event(KeyCode::Up.into());
+        assert!(
+            dashboard
+                .lines(6)
+                .iter()
+                .any(|line| line.to_string().contains("plan-child"))
+        );
+        dashboard.handle_key_event(KeyCode::Home.into());
         let mut newer = card.clone();
         newer.run_id = "run-2".into();
         newer.name = "second".into();

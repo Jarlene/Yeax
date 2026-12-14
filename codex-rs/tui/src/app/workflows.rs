@@ -4,6 +4,7 @@
 
 mod agent_transcript;
 mod dashboard;
+pub(super) use dashboard::PhaseSelection;
 
 use super::App;
 use crate::app_event::AppEvent;

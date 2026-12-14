@@ -2457,3 +2457,108 @@ async fn workflow_center_search_refresh_and_open_run() {
     view.handle_key_event(KeyCode::Enter.into());
     assert!(std::iter::from_fn(||events.try_recv().ok()).any(|ev|matches!(ev, AppEvent::WorkflowCommand {thread_id, command: crate::app::workflows::WorkflowCommand::Detail(run)} if thread_id==id && run=="wf_one")));
 }
+
+#[tokio::test]
+async fn workflow_details_browse_all_phases_and_keep_selection_on_update() {
+    use codex_app_server_protocol::WorkflowAgentInfo;
+    use codex_app_server_protocol::WorkflowPhaseInfo;
+    use codex_app_server_protocol::WorkflowUpdatedNotification;
+    use std::time::Instant;
+
+    let mut app = make_test_app().await;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    app.app_event_tx = AppEventSender::new(tx);
+    let root = ThreadId::new();
+    let child = ThreadId::new();
+    let mut store = crate::history_cell::WorkflowCardStore::default();
+    store.select_thread(&root.to_string());
+    let mut snapshot = WorkflowUpdatedNotification {
+        thread_id: root.to_string(),
+        run_id: "run".into(),
+        revision: 1,
+        name: "research".into(),
+        objective: String::new(),
+        status: "active".into(),
+        foreground: false,
+        phases: [
+            ("Plan", "completed"),
+            ("Build", "active"),
+            ("Verify", "pending"),
+        ]
+        .into_iter()
+        .map(|(title, state)| WorkflowPhaseInfo {
+            title: title.into(),
+            state: state.into(),
+        })
+        .collect(),
+        current_phase: Some("Build".into()),
+        agent_budget: None,
+        agents_used: 1,
+        agents_reserved: 0,
+        agents_remaining: 0,
+        agent_usage_incomplete: false,
+        elapsed_ms: 0,
+        active_agents: 1,
+        current_agent_label: None,
+        agents: vec![WorkflowAgentInfo {
+            agent_id: child.to_string(),
+            label: "researcher".into(),
+            state: "running".into(),
+            phase: Some("Build".into()),
+            model: None,
+            activity: None,
+            context_tokens: None,
+            context_window: None,
+            tokens_used: 0,
+            duration_ms: 0,
+        }],
+        last_event: None,
+        last_event_detail: None,
+        last_event_timestamp: None,
+        pause_message: None,
+        result_summary: None,
+        degraded_fields: vec![],
+    };
+    let mut planner = snapshot.agents[0].clone();
+    planner.agent_id = ThreadId::new().to_string();
+    planner.phase = Some("Plan".into());
+    planner.label = "planner".into();
+    planner.state = "completed".into();
+    snapshot.agents.push(planner);
+    store.apply_update(&snapshot, Instant::now());
+    let mut view = app.agents_overview_view(vec![], None);
+    view.set_workflow_rows(root, &store, None);
+    view.focus_workflows();
+    let text = screen(&view, 130, 20);
+    for expected in [
+        "All phases (2)",
+        "Plan (1) · completed",
+        "› Build (1)",
+        "Verify (0) · pending",
+        "researcher",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains("planner"));
+    view.handle_key_event(KeyCode::Right.into());
+    view.handle_key_event(KeyCode::Up.into());
+    let text = screen(&view, 130, 20);
+    assert!(
+        text.contains("planner") && !text.contains("researcher"),
+        "{text}"
+    );
+    snapshot.revision += 1;
+    snapshot.current_phase = Some("Verify".into());
+    store.apply_update(&snapshot, Instant::now());
+    view.set_workflow_rows(root, &store, view.selected_index());
+    assert!(screen(&view, 130, 20).contains("› Plan (1)"));
+    view.handle_key_event(KeyCode::Down.into());
+    view.handle_key_event(KeyCode::Down.into());
+    assert!(screen(&view, 130, 20).contains("No subagents"));
+    view.handle_key_event(KeyCode::Up.into());
+    view.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|ev| matches!(ev, AppEvent::SelectAgentThread(id) if id==child))
+    );
+}

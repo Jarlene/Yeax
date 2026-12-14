@@ -198,6 +198,8 @@ pub(super) struct AgentsOverviewViewState {
     selection_offscreen: bool,
     list_width: u16,
     status_filter: usize,
+    details_visible: bool,
+    workflow_focus: Option<(usize, crate::app::workflows::PhaseSelection)>,
     workflow_slots: HashMap<(ThreadId, Option<String>), usize>,
     dot_slots: HashMap<String, usize>,
     help_top: Option<usize>,
@@ -717,16 +719,7 @@ impl AgentsOverviewView {
     }
 
     fn render_details(&self, area: Rect, buf: &mut Buffer) {
-        if let Some(row) = self.workflow_row(self.selected) {
-            use crate::history_cell::HistoryCell;
-            let heading = if row.group.is_some() {
-                "Workflow details"
-            } else {
-                "Saved workflows"
-            };
-            let mut lines = vec![Line::from(heading.bold()), Line::default()];
-            lines.extend(row.details.display_lines(area.width));
-            Paragraph::new(lines).render(area, buf);
+        if self.render_workflow_details(area, buf) {
             return;
         }
         let Some(row) = self.selected_row() else {

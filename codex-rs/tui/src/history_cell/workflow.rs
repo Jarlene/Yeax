@@ -314,7 +314,7 @@ fn text_lines(text: String) -> impl Iterator<Item = HyperlinkLine> {
 }
 
 /// Compact rendering for transcript updates and the bare `/workflow` overview.
-fn card_lines(card: &WorkflowCard, now: Instant) -> Vec<HyperlinkLine> {
+fn card_lines(card: &WorkflowCard, now: Instant, include_agents: bool) -> Vec<HyperlinkLine> {
     let phase = card.phase.as_deref().unwrap_or("-");
     let budget = card
         .agent_budget
@@ -330,17 +330,19 @@ fn card_lines(card: &WorkflowCard, now: Instant) -> Vec<HyperlinkLine> {
         budget,
         card.smoothed_elapsed_ms(now) / 1_000
     ))];
-    let recent = card.agents.iter().rev().take(3);
-    if let Some(label) = &card.current_agent_label
-        && !recent.clone().any(|agent| &agent.label == label)
-    {
-        lines.extend(text_lines(format!("  agent: {label}")));
+    if include_agents {
+        let recent = card.agents.iter().rev().take(3);
+        if let Some(label) = &card.current_agent_label
+            && !recent.clone().any(|agent| &agent.label == label)
+        {
+            lines.extend(text_lines(format!("  agent: {label}")));
+        }
+        lines.extend(prefix_hyperlink_lines(
+            recent.rev().map(workflow_agent_row).collect(),
+            "    ".into(),
+            "    ".into(),
+        ));
     }
-    lines.extend(prefix_hyperlink_lines(
-        recent.rev().map(workflow_agent_row).collect(),
-        "    ".into(),
-        "    ".into(),
-    ));
     if let Some(event) = &card.last_event {
         let detail = card
             .last_event_detail
@@ -374,7 +376,7 @@ fn dashboard_lines(cards: &[&WorkflowCard], now: Instant) -> Vec<HyperlinkLine> 
     ))];
     for card in cards {
         lines.extend(prefix_hyperlink_lines(
-            card_lines(card, now),
+            card_lines(card, now, /*include_agents*/ true),
             "  ".into(),
             "  ".into(),
         ));
@@ -399,7 +401,15 @@ impl WorkflowHistoryCell {
     pub(crate) fn from_card(card: &WorkflowCard, now: Instant) -> Self {
         Self {
             run_id: Some(card.run_id.clone()),
-            lines: card_lines(card, now),
+            lines: card_lines(card, now, /*include_agents*/ true),
+        }
+    }
+
+    /// The command center renders the selected phase's agents separately.
+    pub(crate) fn run_summary(card: &WorkflowCard, now: Instant) -> Self {
+        Self {
+            run_id: Some(card.run_id.clone()),
+            lines: card_lines(card, now, /*include_agents*/ false),
         }
     }
 

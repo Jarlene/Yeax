@@ -165,6 +165,9 @@ impl AgentsOverviewView {
             }
             return true;
         }
+        if self.workflow_detail_key(&mut state, key) {
+            return true;
+        }
         if self.center_shortcut_keys.is_pressed(key) {
             return false;
         }

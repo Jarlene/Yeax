@@ -153,6 +153,15 @@ impl Renderable for AgentsOverviewView {
             |area: Rect| area.inner(Margin::new(/*horizontal*/ 2, /*vertical*/ 0));
         let help_top = {
             let mut state = self.state();
+            state.details_visible = !layout.details.is_empty();
+            if !state.details_visible
+                || state
+                    .workflow_focus
+                    .as_ref()
+                    .is_some_and(|(slot, _)| *slot != self.selected)
+            {
+                state.workflow_focus = None;
+            }
             state.list_area = layout.list;
             state.help_area = layout.body;
             state.help_top.filter(|_| self.starting_task.is_none())

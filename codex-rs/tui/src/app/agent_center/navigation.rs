@@ -329,6 +329,7 @@ impl AgentsOverviewView {
 
     pub(super) fn select_filter(&mut self, filter: usize) {
         let mut state = self.state();
+        state.workflow_focus = None;
         state.status_filter = filter;
         state.scroll = 0;
         state.wheel_scrolled = false;
