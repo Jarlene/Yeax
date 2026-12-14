@@ -50,7 +50,7 @@ impl Renderable for AgentStatus {
     fn render(&self, area: Rect, buf: &mut Buffer) {
         if let Some(agent) = self.agent(&self.cards.borrow()) {
             Renderable::render(
-                &Paragraph::new(workflow_agent_row(agent)).wrap(Wrap { trim: false }),
+                &Paragraph::new(workflow_agent_row(agent).line).wrap(Wrap { trim: false }),
                 area,
                 buf,
             );

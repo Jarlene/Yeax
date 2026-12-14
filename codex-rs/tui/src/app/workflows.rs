@@ -583,6 +583,8 @@ impl App {
         }
         self.workflow_cards
             .apply_summaries(&response.runs, Instant::now());
+        self.sync_workflow_agents();
+        self.repaint_agents_overview();
     }
 
     fn show_workflow_catalog(
@@ -780,14 +782,17 @@ impl App {
                     self.workflow_cards.apply_update(snapshot, now);
                 }
                 self.workflow_cards.apply_summaries(&response.runs, now);
+                self.sync_workflow_agents();
+                self.repaint_agents_overview();
                 if matches!(command, WorkflowCommand::Catalog) && !response.catalog.is_empty() {
                     self.show_workflow_catalog(thread_id, response.catalog);
                     return;
                 }
-                if matches!(command, WorkflowCommand::Overview) {
-                    let cards = self.workflow_cards.cards();
-                    let cell = WorkflowHistoryCell::dashboard(&cards, now, &response.names);
-                    self.insert_workflow_cell(cell);
+                if matches!(
+                    command,
+                    WorkflowCommand::Overview | WorkflowCommand::Runs { .. }
+                ) {
+                    self.open_command_center(app_server, true);
                     return;
                 }
                 if let WorkflowCommand::Complete(original) = command {
@@ -829,6 +834,7 @@ impl App {
             Ok(Ok(WorkflowRequestOutcome::Control(response))) => {
                 self.workflow_cards
                     .apply_summaries(std::slice::from_ref(&response.run), now);
+                self.repaint_agents_overview();
                 // Keep the acknowledgement and subsequent snapshots on the same card.
                 if let Some(card) = self.workflow_cards.card(&response.run.run_id) {
                     self.insert_workflow_cell(WorkflowHistoryCell::from_card(card, now));
@@ -867,10 +873,11 @@ impl App {
         {
             return;
         }
+        self.sync_workflow_agents();
+        self.repaint_agents_overview();
         if let Some(card) = self.workflow_cards.card(&notification.run_id) {
             let cell = WorkflowHistoryCell::from_card(card, now);
             self.insert_workflow_cell(cell);
-            self.refresh_agent_picker();
         }
     }
 

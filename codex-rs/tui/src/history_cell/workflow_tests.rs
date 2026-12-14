@@ -4,8 +4,6 @@ use super::WorkflowCard;
 use super::WorkflowCardChange;
 use super::WorkflowCardStore;
 use super::WorkflowHistoryCell;
-use super::card_text;
-use super::dashboard_text;
 use super::is_terminal_status;
 use crate::history_cell::HistoryCell;
 use codex_app_server_protocol::WorkflowAgentInfo;
@@ -184,11 +182,17 @@ fn card_text_renders_status_phase_agents_and_optional_sections() {
     card.pause_message = Some("waiting for permit".to_string());
     card.result_summary = Some("3/3 phases".to_string());
     let card = WorkflowCard::from_notification(&card, now);
-    let text = card_text(&card, now).join("\n");
+    let text = WorkflowHistoryCell::from_card(&card, now)
+        .raw_lines()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(text.contains("workflow run-1 hello-workflow [active]"));
     assert!(text.contains("phase=Research"));
     assert!(text.contains("agents=2/8"));
-    assert!(text.contains("agent: researcher"));
+    assert!(text.contains("● researcher  Running"));
+    assert!(!text.contains("agent: researcher"));
     assert!(text.contains("event: agent_started (researcher)"));
     assert!(text.contains("paused: waiting for permit"));
     assert!(text.contains("result: 3/3 phases"));
@@ -199,8 +203,8 @@ fn card_text_renders_status_phase_agents_and_optional_sections() {
 fn dashboard_reports_an_empty_session_and_history_cell_exposes_the_lines() {
     let now = Instant::now();
     assert_eq!(
-        dashboard_text(&[], now),
-        vec!["No workflow runs for this thread.".to_string()]
+        WorkflowHistoryCell::dashboard(&[], now, &[]).raw_lines()[0].to_string(),
+        "No workflow runs for this thread."
     );
     let mut store = WorkflowCardStore::default();
     store.apply_update(&notification("run-1", 1, "active"), now);
@@ -259,4 +263,25 @@ fn workflow_dashboard_and_agent_pager_share_newest_first_updates() {
     assert!(store.clear("wf_200"));
     assert_eq!(dashboard.borrow().len(), 1);
     assert_eq!(dashboard.borrow()[0].run_id, "wf_100");
+}
+
+#[test]
+fn workflow_agents_retain_native_thread_links_in_wrapped_history() {
+    let now = Instant::now();
+    let mut update = notification("run-1", 1, "active");
+    let child = codex_protocol::ThreadId::new();
+    update.agents[0].agent_id = child.to_string();
+    let card = WorkflowCard::from_notification(&update, now);
+    for cell in [
+        WorkflowHistoryCell::from_card(&card, now),
+        WorkflowHistoryCell::dashboard(&[&card], now, &[]),
+    ] {
+        let lines = cell.transcript_hyperlink_lines(32);
+        let links = lines
+            .iter()
+            .flat_map(|line| &line.hyperlinks)
+            .filter_map(|link| link.agent_id())
+            .collect::<Vec<_>>();
+        assert_eq!(links, vec![child]);
+    }
 }

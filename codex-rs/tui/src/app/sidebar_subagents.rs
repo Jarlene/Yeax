@@ -16,6 +16,20 @@ use std::collections::HashSet;
 mod status;
 use status::State;
 
+fn workflow_state(state: &str) -> State {
+    match state {
+        "running" => State::Running,
+        "completed" => State::Completed,
+        "failed" => State::Failed,
+        "cancelled" => State::Stopped,
+        _ => State::Unavailable,
+    }
+}
+
+pub(crate) fn workflow_agent_status(state: &str) -> (&'static str, &'static str) {
+    workflow_state(state).label()
+}
+
 pub(super) enum OutcomeReplay {
     History,
     Reconnect,
@@ -120,6 +134,76 @@ impl Overview {
 }
 
 impl App {
+    /// Workflow snapshots can precede ThreadStarted or restore an unloaded child.
+    /// Use the same thread identity, ordering and backend ancestry checks as a native spawn.
+    pub(super) fn sync_workflow_agents(&mut self) {
+        let Some(root) = self.task_root else {
+            return;
+        };
+        if !self.workflow_cards.belongs_to(root.thread_id) {
+            return;
+        }
+        let children: Vec<_> = self
+            .workflow_cards
+            .cards()
+            .into_iter()
+            .flat_map(|run| &run.agents)
+            .filter_map(|agent| {
+                let id = ThreadId::from_string(&agent.agent_id).ok()?;
+                (id != root.thread_id)
+                    .then(|| (id, agent.label.clone(), workflow_state(&agent.state)))
+            })
+            .collect();
+        if children.is_empty() {
+            return;
+        }
+        let mut discover = false;
+        for (id, label, state) in children {
+            if self.claim_thread_owner(root.backend_id.thread(id)).is_err() {
+                continue;
+            }
+            let previous = self.agents().get(&id);
+            if previous.is_none()
+                || previous.is_some_and(|entry| entry.agent_nickname.is_none() && !label.is_empty())
+            {
+                let role = previous.and_then(|entry| entry.agent_role.clone());
+                let closed = previous.is_some_and(|entry| entry.is_closed);
+                self.upsert_agent_picker_thread(
+                    id,
+                    (!label.is_empty()).then_some(label),
+                    role,
+                    closed,
+                );
+            }
+            self.agents_mut().mark_parent_owned(id);
+            if state.active() {
+                self.agents_mut().mark_running(id);
+            } else if state.done() {
+                self.agents_mut().mark_stopped(id);
+            }
+            let known = self.is_sidebar_agent(id);
+            if self.register_sidebar_agent(root.thread_id, id) {
+                discover |= !known;
+                let pane = self
+                    .threads
+                    .sidebars
+                    .entry(Some(root.thread_id))
+                    .or_default();
+                let previous = pane.agents.states.get(&id).copied();
+                if state.supersedes(previous, /*start_hint*/ true)
+                    && !(previous == Some(State::Waiting) && state == State::Running)
+                {
+                    pane.agents.states.insert(id, state);
+                }
+            }
+        }
+        if discover && !self.agents_mut().queue_picker_refresh(root.thread_id) {
+            self.queue_sidebar_agent_discovery();
+        }
+        self.refresh_agent_picker();
+        self.chat_widget.request_redraw();
+    }
+
     pub(super) fn observe_parked_spawn(&mut self, parent: ThreadKey, item: &ThreadItemPayload) {
         status::visit_item(item, |raw, state, spawned| {
             let created_worker = spawned && state != State::Unavailable;

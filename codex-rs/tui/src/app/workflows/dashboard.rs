@@ -216,7 +216,7 @@ impl Dashboard {
                         .map(|(_, label)| format!("Agent · {label}")),
                 );
             lines.extend(selected_rows(
-                rows,
+                rows.map(Line::from),
                 self.selected_index(&cards),
                 height.saturating_sub(2),
             ));
@@ -269,14 +269,20 @@ impl Dashboard {
         }
         let rows = agents
             .iter()
-            .map(|agent| crate::history_cell::workflow_agent_row(agent));
+            .map(|agent| crate::history_cell::workflow_agent_row(agent).line);
         let capacity = height.saturating_sub(lines.len() + 2);
         lines.extend(selected_rows(
             rows,
             agent_index(self.agent.as_deref(), &agents),
             capacity,
         ));
-        let mut controls = vec!["← runs", "↑↓ phase", "pg↑↓ agent", "enter view", "o switch"];
+        let mut controls = vec![
+            "← runs",
+            "↑↓ phase",
+            "pg↑↓ agent",
+            "enter switch",
+            "v preview",
+        ];
         if card.status == "active" {
             controls.push("p pause");
         } else if can_resume(&card.status) {
@@ -298,7 +304,7 @@ impl Dashboard {
 }
 
 fn selected_rows(
-    rows: impl Iterator<Item = String>,
+    rows: impl Iterator<Item = Line<'static>>,
     selected: usize,
     height: usize,
 ) -> Vec<Line<'static>> {
@@ -306,11 +312,13 @@ fn selected_rows(
     rows.enumerate()
         .skip(offset)
         .take(height)
-        .map(|(i, row)| {
+        .map(|(i, mut row)| {
             if i == selected {
-                Line::from(format!("› {row}")).cyan().bold()
+                row.spans.insert(0, "› ".into());
+                row.cyan().bold()
             } else {
-                Line::from(format!("  {row}"))
+                row.spans.insert(0, "  ".into());
+                row
             }
         })
         .collect()
@@ -515,11 +523,11 @@ impl BottomPaneView for Dashboard {
                 self.agent = Some(agents[next].agent_id.clone());
                 return;
             }
-            KeyCode::Enter | KeyCode::Char('o') => {
+            KeyCode::Enter | KeyCode::Char('o' | 'v') => {
                 if let Some(agent) = agents.get(agent_index(self.agent.as_deref(), &agents))
                     && let Ok(id) = ThreadId::from_string(&agent.agent_id)
                 {
-                    if key.code == KeyCode::Enter {
+                    if key.code == KeyCode::Char('v') {
                         self.tx.send(AppEvent::WorkflowAgentTranscript {
                             thread_id: self.thread_id,
                             run_id: card.run_id.clone(),
@@ -615,7 +623,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(render(&dashboard).contains("review-child [running] · test-model · 17 tokens"));
+        assert!(render(&dashboard).contains("● review-child  Running · test-model · 17 tokens"));
         assert!(!render(&dashboard).contains("plan-child"));
         assert!(render(&dashboard).contains("ctx 30/100 (30%) · Reading"));
         let mut newer = card.clone();
@@ -646,7 +654,7 @@ mod tests {
         updates.send_replace(vec![card]);
         assert!(render(&dashboard).contains("r resume"));
         assert!(dashboard.next_frame_delay().is_none());
-        dashboard.handle_key_event(KeyCode::Enter.into());
+        dashboard.handle_key_event(KeyCode::Char('v').into());
         assert!(matches!(
             rx.try_recv().unwrap(),
             AppEvent::WorkflowAgentTranscript {thread_id, run_id, agent_id}
@@ -654,7 +662,7 @@ mod tests {
         ));
         assert!(!dashboard.is_complete());
         assert!(render(&dashboard).contains("plan-child"));
-        dashboard.handle_key_event(KeyCode::Char('o').into());
+        dashboard.handle_key_event(KeyCode::Enter.into());
         assert!(matches!(rx.try_recv().unwrap(),AppEvent::SelectAgentThread(id) if id==child));
         assert!(dashboard.is_complete());
     }

@@ -180,11 +180,11 @@ impl AgentsOverviewView {
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                TASK_FILTERS.len() - 1
+                self.filter_count() - 1
             } else {
                 1
             };
-            let filter = (state.status_filter + step) % TASK_FILTERS.len();
+            let filter = (state.status_filter + step) % self.filter_count();
             drop(state);
             self.select_filter(filter);
             return true;

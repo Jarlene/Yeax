@@ -170,7 +170,7 @@ pub(super) fn directory_group_key(cwd: &Path, worktrees_enabled: bool) -> PathBu
 #[derive(Clone, Copy)]
 enum RowTarget {
     Thread(ThreadId),
-    Dot(usize),
+    Auxiliary(usize),
     ShowMore,
 }
 
@@ -198,6 +198,7 @@ pub(super) struct AgentsOverviewViewState {
     selection_offscreen: bool,
     list_width: u16,
     status_filter: usize,
+    workflow_slots: HashMap<(ThreadId, Option<String>), usize>,
     dot_slots: HashMap<String, usize>,
     help_top: Option<usize>,
     pub(super) input: TextArea,
@@ -218,7 +219,7 @@ pub(super) struct AgentsOverviewViewState {
     pub(super) search_sort: HistorySort,
     pub(super) history: Option<HistorySearch>,
     browse_selection: Option<ThreadId>,
-    browse_dot_row: Option<usize>,
+    browse_auxiliary_row: Option<usize>,
     searching: bool,
     pub(super) grouping: AgentsOverviewGrouping,
     pub(super) rename_target: Option<ThreadId>,
@@ -269,7 +270,14 @@ impl AgentsOverviewViewState {
         self.searching = false;
     }
 
+    fn workflows_selected(&self) -> bool {
+        self.status_filter == command_center::WORKFLOW_FILTER
+    }
+
     fn includes_status(&self, group: AgentsOverviewGroup) -> bool {
+        if self.workflows_selected() {
+            return false;
+        }
         command_center::TASK_FILTERS[self.status_filter]
             .1
             .is_none_or(|filter| filter == group)
@@ -282,6 +290,9 @@ impl AgentsOverviewViewState {
     }
 
     fn more_available(&self) -> bool {
+        if self.workflows_selected() {
+            return false;
+        }
         self.history
             .as_ref()
             .map_or(self.has_more && !self.searching, |search| {
@@ -315,6 +326,8 @@ pub(super) struct AgentsOverviewView {
     pub(super) dock_focused: Option<bool>,
     pub(super) hint_focus: crate::footer_hint::HintFocus,
     pub(super) hosted_in_dock: bool,
+    workflows_enabled: bool,
+    workflow_rows: Vec<command_center::WorkflowRow>,
     dot_rows: Vec<(usize, command_center::DotRow)>,
     pub(super) dot_notice: Option<&'static str>,
     use_theme_colors: bool,
@@ -402,6 +415,8 @@ impl AgentsOverviewView {
             directory_group_keys,
             pinned_thread_ranks: None,
             pin_action_supported: true,
+            workflows_enabled: false,
+            workflow_rows: Vec::new(),
             dot_rows: Vec::new(),
             dot_notice: None,
             pin_action_pending: false,
@@ -479,7 +494,7 @@ impl AgentsOverviewView {
     }
 
     pub(super) fn select_first_ranked_match(&mut self, selected: Option<ThreadId>) {
-        if self.dot_row(self.selected).is_some() {
+        if self.dot_row(self.selected).is_some() || self.workflow_row(self.selected).is_some() {
             return;
         }
         let state = self.state();
@@ -605,11 +620,14 @@ impl AgentsOverviewView {
     }
 
     fn activate(&mut self) {
+        if self.selected == usize::MAX && self.state().workflows_selected() {
+            return;
+        }
         if self.selected == usize::MAX && self.state().searching {
             self.load_search_matches(/*additional*/ 10);
             return;
         }
-        if self.activate_dot() {
+        if self.activate_workflow() || self.activate_dot() {
             return;
         }
 
@@ -699,6 +717,18 @@ impl AgentsOverviewView {
     }
 
     fn render_details(&self, area: Rect, buf: &mut Buffer) {
+        if let Some(row) = self.workflow_row(self.selected) {
+            use crate::history_cell::HistoryCell;
+            let heading = if row.group.is_some() {
+                "Workflow details"
+            } else {
+                "Saved workflows"
+            };
+            let mut lines = vec![Line::from(heading.bold()), Line::default()];
+            lines.extend(row.details.display_lines(area.width));
+            Paragraph::new(lines).render(area, buf);
+            return;
+        }
         let Some(row) = self.selected_row() else {
             return;
         };
@@ -870,7 +900,7 @@ impl BottomPaneView for AgentsOverviewView {
         if state.editing_metadata() {
             state.wheel_scrolled = false;
             let restore = state.searching.then_some(state.browse_selection);
-            let dot_row = state.browse_dot_row.take();
+            let dot_row = state.browse_auxiliary_row.take();
             state.finish_search();
             state.rename_target = None;
             state.input.set_text_clearing_elements("");
@@ -984,7 +1014,9 @@ impl AgentsOverviewView {
                     return;
                 } else {
                     state.browse_selection = self.rows.get(self.selected).map(|row| row.thread_id);
-                    state.browse_dot_row = self.dot_row(self.selected).map(|_| self.selected);
+                    state.browse_auxiliary_row = (self.dot_row(self.selected).is_some()
+                        || self.workflow_row(self.selected).is_some())
+                    .then_some(self.selected);
                     state.searching = true;
                     state.restart_history_search();
                 }
@@ -1142,7 +1174,9 @@ impl AgentsOverviewView {
                 }
                 ListAction::MoveRight if !self.state().editing_metadata() => {
                     if self.editor_keymap.list.action_for(key).is_none()
-                        && (self.selected_row().is_some() || self.dot_row(self.selected).is_some())
+                        && (self.selected_row().is_some()
+                            || self.dot_row(self.selected).is_some()
+                            || self.workflow_row(self.selected).is_some())
                     {
                         guard_key();
                     }

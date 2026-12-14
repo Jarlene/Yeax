@@ -1022,3 +1022,91 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn workflow_snapshots_reuse_native_picker_and_sidebar_rows() -> color_eyre::Result<()> {
+    use crate::app::owned_transcript::tests::attach_thread;
+    use crate::app::test_support::enable_side_retention;
+    use crate::app::tests::make_test_app_with_channels;
+    use codex_app_server_protocol::WorkflowAgentInfo;
+    use codex_app_server_protocol::WorkflowUpdatedNotification;
+    use std::time::Instant;
+
+    let (mut app, _events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    enable_side_retention(&mut app)?;
+    let root = ThreadId::new();
+    let child = ThreadId::new();
+    attach_thread(&mut app, root);
+    app.bind_task_root(root);
+    app.workflow_cards.select_thread(&root.to_string());
+    let mut snapshot = WorkflowUpdatedNotification {
+        thread_id: root.to_string(),
+        run_id: "run".into(),
+        revision: 1,
+        name: "research".into(),
+        objective: String::new(),
+        status: "active".into(),
+        foreground: false,
+        phases: vec![],
+        current_phase: None,
+        agent_budget: None,
+        agents_used: 1,
+        agents_reserved: 0,
+        agents_remaining: 0,
+        agent_usage_incomplete: false,
+        elapsed_ms: 0,
+        active_agents: 1,
+        current_agent_label: None,
+        agents: vec![WorkflowAgentInfo {
+            agent_id: child.to_string(),
+            label: "researcher".into(),
+            state: "running".into(),
+            phase: None,
+            model: None,
+            activity: None,
+            context_tokens: None,
+            context_window: None,
+            tokens_used: 0,
+            duration_ms: 0,
+        }],
+        last_event: None,
+        last_event_detail: None,
+        last_event_timestamp: None,
+        pause_message: None,
+        result_summary: None,
+        degraded_fields: vec![],
+    };
+    app.workflow_cards.apply_update(&snapshot, Instant::now());
+    app.sync_workflow_agents();
+    assert!(app.agents().is_parent_owned(child));
+    assert!(app.agents().get(&child).expect("child").is_running);
+    assert!(!app.is_confirmed_sidebar_agent(root, child));
+    assert!(app.confirm_sidebar_agent(root, child));
+    app.upsert_agent_picker_thread(child, Some("Native".into()), None, false);
+    snapshot.revision += 1;
+    snapshot.agents[0].state = "completed".into();
+    app.workflow_cards.apply_update(&snapshot, Instant::now());
+    app.sync_workflow_agents();
+    assert!(!app.agents().get(&child).expect("child").is_running);
+    let picker = app.agent_picker_selection_view_params(Some(child));
+    assert_eq!(picker.items.len(), app.agents().visible_threads().len());
+    assert_eq!(
+        app.agents()
+            .picker_row_ids
+            .iter()
+            .filter(|&&id| id == child)
+            .count(),
+        1
+    );
+    let rows = app
+        .sidebar()
+        .expect("sidebar")
+        .agents
+        .chooser_rows(app.agents());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, child);
+    assert!(rows[0].name.contains("Native"));
+    assert_eq!(rows[0].status, "Completed");
+    assert!(rows[0].selectable);
+    Ok(())
+}

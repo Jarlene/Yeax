@@ -2329,6 +2329,12 @@ impl App {
                 self.open_workflow_agent(tui, app_server, thread_id, &run_id, agent_id);
             }
             AppEvent::WorkflowCommand { thread_id, command } => {
+                if self.chat_widget.thread_id() != Some(thread_id) {
+                    return Ok(AppRunControl::Continue);
+                }
+                if matches!(command, super::workflows::WorkflowCommand::Detail(_) | super::workflows::WorkflowCommand::Catalog) {
+                    self.focus_workspace_composer(tui);
+                }
                 self.handle_workflow_command(app_server, thread_id, command)
                     .await;
             }
