@@ -549,6 +549,17 @@ fn agent_label_line(agent: AgentLabel<'_>) -> HyperlinkLine {
     line
 }
 
+pub(crate) fn append_named_agent(line: &mut HyperlinkLine, id: &str, name: &str) {
+    append_agent(
+        line,
+        AgentLabel {
+            thread_id: parse_thread_id(id),
+            nickname: Some(name),
+            role: None,
+        },
+    );
+}
+
 fn append_agent(line: &mut HyperlinkLine, agent: AgentLabel<'_>) {
     let name = if let Some(nickname) = agent.nickname {
         nickname.to_string().bold()

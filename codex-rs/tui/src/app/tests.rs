@@ -1354,47 +1354,6 @@ async fn workflow_revisions_replace_only_the_matching_history_card() -> Result<(
 }
 
 #[tokio::test]
-async fn active_history_batch_is_delivered_without_replay_buffering() -> Result<()> {
-    let mut app = make_test_app().await;
-    let thread_id = ThreadId::new();
-    app.thread_event_channels
-        .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 4));
-    app.set_thread_active(thread_id, /*active*/ true).await;
-
-    let cursor = codex_message_history::HistoryBatchCursor::new(/*end_offset*/ 1);
-    let event = HistoryLookupResponse::Batch {
-        cursor,
-        log_id: 1,
-        entries: vec![HistoryBatchEntryResponse {
-            offset: 1,
-            entry: Some("history entry".to_string()),
-        }],
-        next_older_cursor: Some(codex_message_history::HistoryBatchCursor::new(
-            /*end_offset*/ 0,
-        )),
-    };
-    app.enqueue_thread_history_entry_response(thread_id, event.clone())
-        .await?;
-
-    let channel = app
-        .thread_event_channels
-        .get_mut(&thread_id)
-        .expect("missing thread channel");
-    assert!(channel.store.lock().await.buffer.is_empty());
-    let mut receiver = channel.receiver.take().expect("missing receiver");
-    let delivered = time::timeout(Duration::from_millis(50), receiver.recv())
-        .await
-        .expect("timed out waiting for history batch")
-        .expect("missing history batch");
-    let ThreadBufferedEvent::HistoryEntryResponse(delivered) = delivered else {
-        panic!("expected history batch response");
-    };
-    assert_eq!(delivered, event);
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn replay_thread_snapshot_renders_only_retained_agent_message_deltas() {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();

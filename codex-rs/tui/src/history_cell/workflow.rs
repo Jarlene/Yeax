@@ -6,10 +6,15 @@
 //! Elapsed time for active runs is smoothed locally from `received_at`.
 
 use super::HistoryCell;
+use crate::terminal_hyperlinks::HyperlinkLine;
+use crate::terminal_hyperlinks::adaptive_wrap_hyperlink_lines;
+use crate::terminal_hyperlinks::prefix_hyperlink_lines;
+use crate::terminal_hyperlinks::visible_lines;
 use codex_app_server_protocol::WorkflowAgentInfo;
 use codex_app_server_protocol::WorkflowPhaseInfo;
 use codex_app_server_protocol::WorkflowRunSummary;
 use codex_app_server_protocol::WorkflowUpdatedNotification;
+use ratatui::style::Stylize;
 use ratatui::text::Line;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -146,6 +151,10 @@ pub(crate) struct WorkflowCardStore {
 }
 
 impl WorkflowCardStore {
+    pub(crate) fn belongs_to(&self, thread_id: codex_protocol::ThreadId) -> bool {
+        self.thread_id == thread_id.to_string()
+    }
+
     pub(crate) fn select_thread(&mut self, thread_id: &str) {
         if self.thread_id != thread_id {
             *self = Self {
@@ -268,7 +277,7 @@ impl WorkflowCardStore {
     }
 }
 
-pub(crate) fn workflow_agent_row(a: &WorkflowAgentInfo) -> String {
+pub(crate) fn workflow_agent_row(a: &WorkflowAgentInfo) -> HyperlinkLine {
     let context = match (a.context_tokens, a.context_window) {
         (Some(used), Some(window)) if window > 0 => format!(
             " · ctx {used}/{window} ({}%)",
@@ -281,24 +290,37 @@ pub(crate) fn workflow_agent_row(a: &WorkflowAgentInfo) -> String {
         .activity
         .as_deref()
         .map_or_else(String::new, |text| format!(" · {text}"));
-    format!(
-        "{} [{}] · {} · {} tokens · {:.1}s{context}{activity}",
-        a.label,
-        a.state,
-        a.model.as_deref().unwrap_or("default"),
-        a.tokens_used,
-        a.duration_ms as f64 / 1000.0
-    )
+    let (symbol, status) = crate::app::workflow_agent_status(&a.state);
+    let mut row = HyperlinkLine::from(format!("{symbol} "));
+    crate::multi_agents::append_named_agent(&mut row, &a.agent_id, &a.label);
+    row.line.push_span(format!("  {status}"));
+    row.line.push_span(
+        format!(
+            " · {} · {} tokens · {:.1}s{context}{activity}",
+            a.model.as_deref().unwrap_or("default"),
+            a.tokens_used,
+            a.duration_ms as f64 / 1000.0
+        )
+        .dim(),
+    );
+    row
+}
+
+fn text_lines(text: String) -> impl Iterator<Item = HyperlinkLine> {
+    text.lines()
+        .map(|line| HyperlinkLine::from(line.to_string()))
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// Compact rendering for transcript updates and the bare `/workflow` overview.
-pub(crate) fn card_text(card: &WorkflowCard, now: Instant) -> Vec<String> {
+fn card_lines(card: &WorkflowCard, now: Instant, include_agents: bool) -> Vec<HyperlinkLine> {
     let phase = card.phase.as_deref().unwrap_or("-");
     let budget = card
         .agent_budget
         .map(|budget| format!("/{budget}"))
         .unwrap_or_default();
-    let mut lines = vec![format!(
+    let mut lines = vec![HyperlinkLine::from(format!(
         "workflow {} {} [{}] phase={} agents={}{} elapsed={}s",
         card.run_id,
         card.name,
@@ -307,12 +329,19 @@ pub(crate) fn card_text(card: &WorkflowCard, now: Instant) -> Vec<String> {
         card.agents_used,
         budget,
         card.smoothed_elapsed_ms(now) / 1_000
-    )];
-    if let Some(agent) = &card.current_agent_label {
-        lines.push(format!("  agent: {agent}"));
-    }
-    for agent in card.agents.iter().rev().take(3).rev() {
-        lines.push(format!("    {}", workflow_agent_row(agent)));
+    ))];
+    if include_agents {
+        let recent = card.agents.iter().rev().take(3);
+        if let Some(label) = &card.current_agent_label
+            && !recent.clone().any(|agent| &agent.label == label)
+        {
+            lines.extend(text_lines(format!("  agent: {label}")));
+        }
+        lines.extend(prefix_hyperlink_lines(
+            recent.rev().map(workflow_agent_row).collect(),
+            "    ".into(),
+            "    ".into(),
+        ));
     }
     if let Some(event) = &card.last_event {
         let detail = card
@@ -320,31 +349,37 @@ pub(crate) fn card_text(card: &WorkflowCard, now: Instant) -> Vec<String> {
             .as_ref()
             .map(|detail| format!(" ({detail})"))
             .unwrap_or_default();
-        lines.push(format!("  event: {event}{detail}"));
+        lines.extend(text_lines(format!("  event: {event}{detail}")));
     }
     if let Some(message) = &card.pause_message {
-        lines.push(format!("  paused: {message}"));
+        lines.extend(text_lines(format!("  paused: {message}")));
     }
     if let Some(summary) = &card.result_summary {
-        lines.push(format!("  result: {summary}"));
+        lines.extend(text_lines(format!("  result: {summary}")));
     }
     if !card.degraded_fields.is_empty() {
-        lines.push(format!("  degraded: {}", card.degraded_fields.join(", ")));
+        lines.extend(text_lines(format!(
+            "  degraded: {}",
+            card.degraded_fields.join(", ")
+        )));
     }
     lines
 }
 
-pub(crate) fn dashboard_text(cards: &[&WorkflowCard], now: Instant) -> Vec<String> {
+fn dashboard_lines(cards: &[&WorkflowCard], now: Instant) -> Vec<HyperlinkLine> {
     if cards.is_empty() {
-        return vec!["No workflow runs for this thread.".to_string()];
+        return vec!["No workflow runs for this thread.".into()];
     }
-    let mut lines = vec![format!("Workflow runs ({}):", cards.len())];
+    let mut lines = vec![HyperlinkLine::from(format!(
+        "Workflow runs ({}):",
+        cards.len()
+    ))];
     for card in cards {
-        lines.extend(
-            card_text(card, now)
-                .into_iter()
-                .map(|line| format!("  {line}")),
-        );
+        lines.extend(prefix_hyperlink_lines(
+            card_lines(card, now, /*include_agents*/ true),
+            "  ".into(),
+            "  ".into(),
+        ));
     }
     lines
 }
@@ -352,60 +387,63 @@ pub(crate) fn dashboard_text(cards: &[&WorkflowCard], now: Instant) -> Vec<Strin
 #[derive(Debug, Clone)]
 pub(crate) struct WorkflowHistoryCell {
     pub(crate) run_id: Option<String>,
-    lines: Vec<Line<'static>>,
+    lines: Vec<HyperlinkLine>,
 }
 
 impl WorkflowHistoryCell {
     pub(crate) fn from_strings(lines: Vec<String>) -> Self {
         Self {
             run_id: None,
-            lines: lines
-                .into_iter()
-                .flat_map(|text| {
-                    text.lines()
-                        .map(|line| Line::from(line.to_string()))
-                        .collect::<Vec<_>>()
-                })
-                .collect(),
+            lines: lines.into_iter().flat_map(text_lines).collect(),
         }
     }
 
     pub(crate) fn from_card(card: &WorkflowCard, now: Instant) -> Self {
         Self {
             run_id: Some(card.run_id.clone()),
-            ..Self::from_strings(card_text(card, now))
+            lines: card_lines(card, now, /*include_agents*/ true),
+        }
+    }
+
+    /// The command center renders the selected phase's agents separately.
+    pub(crate) fn run_summary(card: &WorkflowCard, now: Instant) -> Self {
+        Self {
+            run_id: Some(card.run_id.clone()),
+            lines: card_lines(card, now, /*include_agents*/ false),
         }
     }
 
     pub(crate) fn dashboard(cards: &[&WorkflowCard], now: Instant, names: &[String]) -> Self {
-        let mut lines = dashboard_text(cards, now);
+        let mut lines = dashboard_lines(cards, now);
         if !names.is_empty() {
-            lines.push(format!("Saved workflows: {}", names.join(", ")));
+            lines.push(format!("Saved workflows: {}", names.join(", ")).into());
         }
-        lines.push(
-            "Use /workflow <name> [args] to start, or /workflows to browse runs.".to_string(),
-        );
-        Self::from_strings(lines)
+        lines.push("Use /workflow <name> [args] to start, or /workflows to browse runs.".into());
+        Self {
+            run_id: None,
+            lines,
+        }
     }
 }
 
 impl HistoryCell for WorkflowHistoryCell {
     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
-        self.lines
-            .iter()
-            .flat_map(|line| {
-                crate::wrapping::adaptive_wrap_line(
-                    line,
-                    crate::wrapping::RtOptions::new(usize::from(width.max(1))),
-                )
-                .into_iter()
-                .map(|line| Line::from(line.to_string()))
-            })
-            .collect()
+        visible_lines(self.display_hyperlink_lines(width))
+    }
+
+    fn display_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
+        adaptive_wrap_hyperlink_lines(
+            &self.lines,
+            crate::wrapping::RtOptions::new(usize::from(width.max(1))),
+        )
+    }
+
+    fn transcript_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
+        self.display_hyperlink_lines(width)
     }
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
-        self.lines.clone()
+        visible_lines(self.lines.clone())
     }
 }
 

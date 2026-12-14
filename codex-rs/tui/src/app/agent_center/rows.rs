@@ -62,7 +62,11 @@ impl AgentsOverviewView {
         let padding = u16::from(area.height >= 3);
         state.list_width = area.width;
         let top_padding = padding;
-        let heading = "Tasks";
+        let heading = if state.workflows_selected() {
+            "Name"
+        } else {
+            "Tasks"
+        };
         let has_dots = (state.status_filter == 0
             && state.connection_notice.is_none()
             && self.dot_notice.is_some())
@@ -149,6 +153,12 @@ impl AgentsOverviewView {
             line(
                 if state.connection_notice.is_some() {
                     "Reconnecting…"
+                } else if state.workflows_selected() {
+                    if state.search.is_empty() {
+                        "No workflows yet"
+                    } else {
+                        "No matching workflows"
+                    }
                 } else if state.history.is_some() {
                     "No matching tasks"
                 } else if state.loading && self.rows.is_empty() {
@@ -212,6 +222,9 @@ impl AgentsOverviewView {
             for task in indices.iter().filter_map(|&index| self.rows.get(index)) {
                 status_width = status_width.max(status_for(task).0.width());
                 updated_width = updated_width.max(task_age(task).width());
+            }
+            for workflow in indices.iter().filter_map(|&index| self.workflow_row(index)) {
+                status_width = status_width.max(workflow.status.width());
             }
             for dot in indices.iter().filter_map(|&index| self.dot_row(index)) {
                 status_width = status_width.max(dot.status.width());
@@ -339,8 +352,10 @@ impl AgentsOverviewView {
                     line(notice.dim(), rect, buf);
                     continue;
                 }
-                TaskListRow::Dot(index) => {
-                    state.row_hits.push((RowTarget::Dot(*index), background));
+                TaskListRow::Auxiliary(index) => {
+                    state
+                        .row_hits
+                        .push((RowTarget::Auxiliary(*index), background));
                     let selected = is_selected(*index);
                     let style = if selected {
                         selected_style
@@ -348,7 +363,22 @@ impl AgentsOverviewView {
                         Style::default()
                     };
                     buf.set_style(background, style);
-                    if let Some(dot) = self.dot_row(*index) {
+                    if let Some(workflow) = self.workflow_row(*index) {
+                        let marker = if selected { "›" } else { " " };
+                        let (title, status, _) = columns(rect, widths);
+                        line(Line::from(format!("{marker} ↳")).style(style), rect, buf);
+                        let name = if status.is_empty() && !workflow.status.is_empty() {
+                            format!("[{}] {}", workflow.status, workflow.title)
+                        } else {
+                            workflow.title.clone()
+                        };
+                        line(Line::from(name).style(style), title, buf);
+                        line(
+                            Line::from(workflow.status.clone()).style(style),
+                            status,
+                            buf,
+                        );
+                    } else if let Some(dot) = self.dot_row(*index) {
                         let marker = if selected { "›" } else { " " };
                         let icon = Line::from(vec![marker.into(), " ◈".fg(dot.color)]).style(style);
                         line(icon, rect, buf);

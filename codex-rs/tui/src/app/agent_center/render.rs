@@ -153,6 +153,15 @@ impl Renderable for AgentsOverviewView {
             |area: Rect| area.inner(Margin::new(/*horizontal*/ 2, /*vertical*/ 0));
         let help_top = {
             let mut state = self.state();
+            state.details_visible = !layout.details.is_empty();
+            if !state.details_visible
+                || state
+                    .workflow_focus
+                    .as_ref()
+                    .is_some_and(|(slot, _)| *slot != self.selected)
+            {
+                state.workflow_focus = None;
+            }
             state.list_area = layout.list;
             state.help_area = layout.body;
             state.help_top.filter(|_| self.starting_task.is_none())
@@ -215,7 +224,7 @@ impl Renderable for AgentsOverviewView {
             inset(layout.header),
             buf,
         );
-        let labels = TASK_FILTERS
+        let mut labels = TASK_FILTERS
             .iter()
             .map(|(label, group)| {
                 let count = self
@@ -223,10 +232,25 @@ impl Renderable for AgentsOverviewView {
                     .iter()
                     .filter(|row| state.includes_row(row))
                     .filter(|row| group.is_none_or(|group| group == row.group))
-                    .count();
+                    .count()
+                    + self
+                        .workflow_rows
+                        .iter()
+                        .filter(|row| {
+                            row.group.is_some() && (group.is_none() || *group == row.group)
+                        })
+                        .count();
                 format!("{label} {count}")
             })
             .collect::<Vec<_>>();
+        if self.workflows_enabled {
+            let count = self
+                .workflow_rows
+                .iter()
+                .filter(|row| row.group.is_some())
+                .count();
+            labels.push(format!("Workflows {count}"));
+        }
         let mut tabs = inset(row(layout.header, /*offset*/ 1, /*height*/ 1));
         if tabs.width >= 80 && !filter_keys.is_empty() {
             let filter_hint = shortcut(&filter_keys, "filter");

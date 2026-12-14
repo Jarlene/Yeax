@@ -225,6 +225,14 @@ impl App {
     }
 
     pub(super) fn open_agents_overview(&mut self, app_server: &AppServerSession) {
+        self.open_command_center(app_server, false);
+    }
+
+    pub(super) fn open_command_center(
+        &mut self,
+        app_server: &AppServerSession,
+        focus_workflows: bool,
+    ) {
         self.discover_dot_for_agents(app_server);
         let dock = self.local_settings.workspace_enabled(&self.config);
         let overview = &mut self.agents_overview;
@@ -241,7 +249,10 @@ impl App {
             let index = overview.workspace.selected_index()?;
             overview.visible_thread_ids.get(index).copied()
         });
-        let view = self.agents_overview_view(threads, selected_thread_id);
+        let mut view = self.agents_overview_view(threads, selected_thread_id);
+        if focus_workflows {
+            view.focus_workflows();
+        }
         self.agents_overview.visible_thread_ids = view.thread_ids();
         if dock {
             self.agents_overview.workspace.replace_view(view);
@@ -868,6 +879,21 @@ impl App {
                 };
             }
             view.set_dot_rows(dots, self.overview_selected_index());
+        }
+        if let Some(thread_id) = self.chat_widget.thread_id()
+            && self
+                .chat_widget
+                .config_ref()
+                .features
+                .enabled(codex_features::Feature::Workflows)
+        {
+            view.set_workflow_rows(
+                thread_id,
+                &self.workflow_cards,
+                self.overview_selected_index(),
+            );
+        } else {
+            view.disable_workflow_filter();
         }
         let pins = &self.agents_overview.pins_by_backend;
         view.pinned_thread_ranks = pins.values().any(Option::is_some).then(|| {

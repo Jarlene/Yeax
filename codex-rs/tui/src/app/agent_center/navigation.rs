@@ -19,7 +19,7 @@ pub(super) enum TaskListRow {
     Context(usize),
     Gap,
     ShowMore,
-    Dot(usize),
+    Auxiliary(usize),
     DotNotice(&'static str),
 }
 
@@ -32,7 +32,7 @@ impl TaskListRow {
     pub(super) fn selection_index(&self) -> Option<usize> {
         match self {
             Self::Task(index) => Some(*index),
-            Self::Dot(index) => Some(*index),
+            Self::Auxiliary(index) => Some(*index),
             Self::DotNotice(_) | Self::StartingGroup | Self::Starting | Self::StartingContext => {
                 None
             }
@@ -200,7 +200,7 @@ impl AgentsOverviewView {
                     entries.push(TaskListRow::Group(index));
                     shared_heading = true;
                 }
-                entries.push(TaskListRow::Dot(index));
+                entries.push(TaskListRow::Auxiliary(index));
                 continue;
             }
             if index == usize::MAX {
@@ -268,7 +268,7 @@ impl AgentsOverviewView {
                 | TaskListRow::Context(_)
                 | TaskListRow::Gap
                 | TaskListRow::ShowMore => {}
-                TaskListRow::Dot(index) => {
+                TaskListRow::Auxiliary(index) => {
                     if sections.is_empty() {
                         sections.push(index);
                     }
@@ -329,6 +329,7 @@ impl AgentsOverviewView {
 
     pub(super) fn select_filter(&mut self, filter: usize) {
         let mut state = self.state();
+        state.workflow_focus = None;
         state.status_filter = filter;
         state.scroll = 0;
         state.wheel_scrolled = false;
@@ -366,7 +367,7 @@ impl AgentsOverviewView {
                 .into_iter()
                 .find(|&index| self.rows[index].thread_id == id),
             Some(RowTarget::ShowMore) => self.state().more_available().then_some(usize::MAX),
-            Some(RowTarget::Dot(index)) => {
+            Some(RowTarget::Auxiliary(index)) => {
                 self.selectable_indices().contains(&index).then_some(index)
             }
             None => None,
